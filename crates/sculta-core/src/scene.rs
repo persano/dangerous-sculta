@@ -3858,6 +3858,18 @@ impl Scene {
                 }
                 warnings.push(warning);
             }
+            if inv.components > 1 && inv.components <= 4096 {
+                let ext = entry.mesh.aabb().size();
+                let gap = 1e-3 * ext.x.max(ext.y).max(ext.z);
+                let groups = crate::boolean::floating_shell_groups(&entry.mesh, gap);
+                if groups.len() > 1 {
+                    warnings.push(format!(
+                        "part '{name}' has {} groups of shells with gaps between them (largest group: {} shells). Floating pieces are intended for scattered props; otherwise join them.",
+                        groups.len(),
+                        groups[0]
+                    ));
+                }
+            }
             let overlap = entry.overlap_check();
             if overlap == OverlapCheck::Overlap {
                 all_manifold = false;

@@ -10996,6 +10996,56 @@ pub(crate) fn count_sealed_cavities(mesh: &PolyMesh) -> usize {
         .count()
 }
 
+/// Groups of shells in one part whose bounding boxes do not touch any other group's: the part has
+/// pieces floating clear of each other (a pole that stops short of its sign). Bounding boxes make
+/// this conservative: it never reports pieces that merely sit close, only ones with a real gap.
+/// Returns each group's shell count, largest first; a single entry means nothing floats.
+pub fn floating_shell_groups(mesh: &PolyMesh, gap: f64) -> Vec<usize> {
+    let comps = connected_face_groups(mesh);
+    let nc = comps.len();
+    if nc <= 1 {
+        return vec![nc];
+    }
+    let boxes: Vec<Aabb> = comps
+        .iter()
+        .map(|faces| {
+            let mut bb = Aabb::empty();
+            for &fi in faces {
+                for &vi in &mesh.faces[fi].verts {
+                    bb.include(mesh.verts[vi]);
+                }
+            }
+            bb
+        })
+        .collect();
+    let mut parent: Vec<usize> = (0..nc).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for a in 0..nc {
+        for b in (a + 1)..nc {
+            if boxes[a].is_valid() && boxes[b].is_valid() && boxes[a].overlaps(&boxes[b], gap) {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                if ra != rb {
+                    parent[ra] = rb;
+                }
+            }
+        }
+    }
+    let mut sizes: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for c in 0..nc {
+        let r = find(&mut parent, c);
+        *sizes.entry(r).or_insert(0) += 1;
+    }
+    let mut out: Vec<usize> = sizes.into_values().collect();
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out
+}
+
 /// Multi-shell overlap check in near-linear time: shells are labelled by union-find, then a
 /// single triangle BVH finds candidate pairs across shells. A work budget bounds pathological
 /// layouts; when it runs out the result is `Unverified` instead of a multi-minute stall.
