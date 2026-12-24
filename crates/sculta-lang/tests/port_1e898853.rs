@@ -32,16 +32,16 @@ fn a_twisted_loop_spreads_its_twist() {
             "p = sweep([(-1,-1),(1,-1),(1,1),(-1,1)], [(10*cos(2*pi*i/24), 10*sin(2*pi*i/24), 0) for i in range(24)], closed=true, twist={twist})"
         )
     };
-    let volume = |twist: u32| {
+    // A seam that jumps back to the untwisted profile shows as one span with long edges.
+    for twist in [90, 360] {
         let mut s = Scene::new();
         eval_script(&mut s, Dialect::Pipe, &ring(twist)).expect("ring");
-        let inv = MeshInvariants::compute(s.get_part("p").expect("part"));
-        assert!(inv.watertight, "twist {twist}");
-        inv.volume
-    };
-    let plain = volume(0);
-    for twist in [90, 360] {
-        assert!((volume(twist) / plain - 1.0).abs() < 0.03, "twist {twist}: {} of {plain}", volume(twist));
+        let part = s.get_part("p").expect("part");
+        assert!(MeshInvariants::compute(part).watertight, "twist {twist}");
+        let longest = part.faces.iter().flat_map(|f| {
+            (0..f.verts.len()).map(move |k| (part.verts[f.verts[k]] - part.verts[f.verts[(k + 1) % f.verts.len()]]).len())
+        });
+        assert!(longest.fold(0.0, f64::max) < 3.1, "twist {twist}");
     }
     let e = pipe_err(&ring(45));
     assert!(e.contains("back onto itself"), "{e}");
