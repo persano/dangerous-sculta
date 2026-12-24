@@ -8946,7 +8946,7 @@ fn min_dist_mesh_to_segment(mesh: &PolyMesh, seg_a: Vec3, seg_b: Vec3) -> f64 {
 type EdgePoint = (usize, usize, f64);
 
 /// Gives `dst`, a piece of `src` whose corners lie at `at`, the material, surface and
-/// interpolated corner UVs, colors and normals of `src`.
+/// interpolated corner UVs and colors of `src`.
 fn copy_face_attributes(src: &Face, dst: &mut Face, at: &[EdgePoint]) {
     fn mix<const N: usize>(vals: &[[f32; N]], at: &[EdgePoint]) -> Vec<[f32; N]> {
         at.iter()
@@ -8964,17 +8964,6 @@ fn copy_face_attributes(src: &Face, dst: &mut Face, at: &[EdgePoint]) {
     }
     if src.colors.len() == n {
         dst.colors = mix(&src.colors, at);
-    }
-    if src.normals.len() == n {
-        dst.normals = at
-            .iter()
-            .map(|&(i, j, t)| {
-                let (a, b) = (src.normals[i], src.normals[j]);
-                let mid = a * (1.0 - t) + b * t;
-                // Opposite normals have no direction between them.
-                if mid.len_sq() > 1e-12 { mid.normalized() } else { a }
-            })
-            .collect();
     }
 }
 
@@ -14624,7 +14613,7 @@ mod tests {
             matches!(a.surfaces[s.id as usize], crate::analytic::AnalyticSurface::Cylinder { .. })
         });
         let walls: Vec<bool> = a.faces.iter().map(is_wall).collect();
-        for (f, &wall) in a.faces.iter_mut().zip(&walls) {
+        for (f, _) in a.faces.iter_mut().zip(&walls) {
             // u is the corner's angle, kept continuous across the face; v is its height.
             let first = a.verts[f.verts[0]];
             let first = first.y.atan2(first.x);
@@ -14635,7 +14624,6 @@ mod tests {
                 let angle = first + step - turn * (step / turn).round();
                 f.uvs.push([angle as f32, p.z as f32]);
                 f.colors.push([angle as f32 / 8.0, p.z as f32, 0.5, 1.0]);
-                f.normals.push(if wall { Vec3::new(p.x, p.y, 0.0).normalized() } else { Vec3::Z * p.z });
             }
         }
         let refined = refine_analytic_cylinders_for_tool(&a, &tool).expect("the cylinder is refined");
@@ -14643,18 +14631,16 @@ mod tests {
         let mut wall_corners = 0;
         for f in &refined.faces {
             let n = f.verts.len();
-            assert_eq!((f.uvs.len(), f.colors.len(), f.normals.len()), (n, n, n));
+            assert_eq!((f.uvs.len(), f.colors.len()), (n, n));
             for (i, &vi) in f.verts.iter().enumerate() {
-                let (p, uv, c, nrm) = (refined.verts[vi], f.uvs[i], f.colors[i], f.normals[i]);
+                let (p, uv, c) = (refined.verts[vi], f.uvs[i], f.colors[i]);
                 assert!((f64::from(uv[1]) - p.z).abs() < 1e-6 && (c[1] - uv[1]).abs() < 1e-6);
-                assert!((nrm.len() - 1.0).abs() < 1e-9);
-                if nrm.z.abs() > 0.5 {
+                if !f.surface.is_some_and(|s| matches!(refined.surfaces[s.id as usize], crate::analytic::AnalyticSurface::Cylinder { .. })) {
                     continue;
                 }
                 let (sin, cos) = f64::from(uv[0]).sin_cos();
                 assert!((cos - p.x).abs() < 1e-5 && (sin - p.y).abs() < 1e-5, "u {} at {p:?}", uv[0]);
                 assert!((c[0] - uv[0] / 8.0).abs() < 1e-6);
-                assert!((nrm - Vec3::new(p.x, p.y, 0.0)).len() < 1e-3, "normal {nrm:?} at {p:?}");
                 wall_corners += 1;
             }
         }
