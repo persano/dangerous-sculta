@@ -4180,7 +4180,9 @@ impl Scene {
                     min: Vec3::from_array(part.inv.bbox_min),
                     max: Vec3::from_array(part.inv.bbox_max),
                 };
-                if bb.is_valid() {
+                // a text label is placed beside the model on purpose
+                let label = part.mesh.faces.iter().all(|f| f.has_tag("text"));
+                if bb.is_valid() && !label {
                     boxes.push((name.as_str(), bb));
                 }
             }

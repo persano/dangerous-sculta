@@ -582,7 +582,7 @@ fn parse_conjunction<T>(
 /// Split `x>1.5` / `z<0` into `(axis, is_greater, value_text)`.
 fn split_coord_term(s: &str) -> Option<(char, bool, &str)> {
     let axis = s.chars().next()?.to_ascii_lowercase();
-    if !matches!(axis, 'x' | 'y' | 'z') {
+    if !matches!(axis, 'x'..='z') {
         return None;
     }
     let rest = &s[1..];
