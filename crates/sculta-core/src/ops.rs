@@ -1903,107 +1903,115 @@ fn try_bevel_vertical_prism(
         outer: poly,
         holes,
     } = extract_z_prism_footprint(mesh)?;
-    let n = poly.len();
-    let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
     let mut fillet_cyls: Vec<(AnalyticSurface, bool)> = Vec::new();
     let z_mid = 0.5 * (z0 + z1);
     let cos_sharp_thresh = 20.0_f64.to_radians().cos();
     let mut beveled_any = false;
     let mut min_clamped_d: Option<f64> = None;
 
-    for i in 0..n {
-        let prev = poly[(i + n - 1) % n];
-        let curr = poly[i];
-        let next = poly[(i + 1) % n];
-        let e1 = (prev.0 - curr.0, prev.1 - curr.1);
-        let e2 = (next.0 - curr.0, next.1 - curr.1);
-        let l1 = e1.0.hypot(e1.1);
-        let l2 = e2.0.hypot(e2.1);
-        if l1 < 1e-6 || l2 < 1e-6 {
-            return None;
-        }
-        let u1 = (e1.0 / l1, e1.1 / l1);
-        let u2 = (e2.0 / l2, e2.1 / l2);
-        // Skip nearly straight / smooth-curve vertices (turning angle < 20 deg)
-        let cos_turn = -(u1.0 * u2.0 + u1.1 * u2.1);
-        if cos_turn > cos_sharp_thresh {
-            rounded.push(curr);
-            continue;
-        }
-        beveled_any = true;
-
-        // Two rounded corners can share an edge, so each may take up to half of it; at exactly
-        // half, the two arcs meet and the edge disappears (a stadium end).
-        let d = radius.min(l1 * 0.5).min(l2 * 0.5);
-        if d < radius - 1e-9 {
-            min_clamped_d = Some(min_clamped_d.map_or(d, |m| m.min(d)));
-        }
-        let p_start = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
-        let p_end = (curr.0 + u2.0 * d, curr.1 + u2.1 * d);
-
-        if segments == 1 {
-            rounded.push(p_start);
-            rounded.push(p_end);
-        } else if custom_shape {
-            // Superellipse corner curve in local `(u1, u2)` frame anchored at `opp = curr + u1*d + u2*d`.
-            let opp = (curr.0 + (u1.0 + u2.0) * d, curr.1 + (u1.1 + u2.1) * d);
-            for &(u, v) in &arc_uv {
-                // `(1, 0) -> p_start = opp - u2*d`; `(0, 1) -> p_end = opp - u1*d`.
-                rounded.push((
-                    opp.0 - u2.0 * (d * u) - u1.0 * (d * v),
-                    opp.1 - u2.1 * (d * u) - u1.1 * (d * v),
-                ));
+    // The outer outline and every hole are rounded alike; a CW hole flips the fillet's sense by itself.
+    let mut round = |poly: &[(f64, f64)]| -> Option<Vec<(f64, f64)>> {
+        let n = poly.len();
+        let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
+        let mut sharp = false;
+        for i in 0..n {
+            let prev = poly[(i + n - 1) % n];
+            let curr = poly[i];
+            let next = poly[(i + 1) % n];
+            let e1 = (prev.0 - curr.0, prev.1 - curr.1);
+            let e2 = (next.0 - curr.0, next.1 - curr.1);
+            let l1 = e1.0.hypot(e1.1);
+            let l2 = e2.0.hypot(e2.1);
+            if l1 < 1e-6 || l2 < 1e-6 {
+                return None;
             }
-        } else {
-            // Circular fillet tangent to both edges at p_start and p_end
-            let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-0.999, 0.999);
-            let half_angle = dot.acos() * 0.5;
-            let tan_half = half_angle.tan();
-            let arc_r = d * tan_half;
-            // Bisector direction pointing inward
-            let bis = (u1.0 + u2.0, u1.1 + u2.1);
-            let bl = bis.0.hypot(bis.1);
-            if bl < 1e-6 {
-                rounded.push(p_start);
-                rounded.push(p_end);
+            let u1 = (e1.0 / l1, e1.1 / l1);
+            let u2 = (e2.0 / l2, e2.1 / l2);
+            // Skip nearly straight / smooth-curve vertices (turning angle < 20 deg)
+            let cos_turn = -(u1.0 * u2.0 + u1.1 * u2.1);
+            if cos_turn > cos_sharp_thresh {
+                rounded.push(curr);
                 continue;
             }
-            let dist_c = d / half_angle.cos();
-            let center = (
-                curr.0 + (bis.0 / bl) * dist_c,
-                curr.1 + (bis.1 / bl) * dist_c,
-            );
-            if segments >= 3 && arc_r > 1e-7 {
-                // CCW outer loop: convex corner turns left (`u2 × u1 > 0`), concave turns right.
-                let cross_z = u2.0 * u1.1 - u2.1 * u1.0;
-                let same_sense = cross_z >= 0.0;
-                fillet_cyls.push((
-                    AnalyticSurface::cylinder(Vec3::new(center.0, center.1, z_mid), Vec3::Z, arc_r),
-                    same_sense,
-                ));
+            sharp = true;
+
+            // Two rounded corners can share an edge, so each may take up to half of it; at exactly
+            // half, the two arcs meet and the edge disappears (a stadium end).
+            let d = radius.min(l1 * 0.5).min(l2 * 0.5);
+            if d < radius - 1e-9 {
+                min_clamped_d = Some(min_clamped_d.map_or(d, |m| m.min(d)));
             }
-            let a0 = (p_start.1 - center.1).atan2(p_start.0 - center.0);
-            let mut a1 = (p_end.1 - center.1).atan2(p_end.0 - center.0);
-            let mut da = a1 - a0;
-            while da > PI {
-                da -= 2.0 * PI;
-            }
-            while da < -PI {
-                da += 2.0 * PI;
-            }
-            a1 = a0 + da;
-            for s in 0..=segments {
-                let t = (s as f64) / (segments as f64);
-                let a = a0 + (a1 - a0) * t;
-                rounded.push((center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
+            let p_start = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
+            let p_end = (curr.0 + u2.0 * d, curr.1 + u2.1 * d);
+
+            if segments == 1 {
+                rounded.push(p_start);
+                rounded.push(p_end);
+            } else if custom_shape {
+                // Superellipse corner curve in local `(u1, u2)` frame anchored at `opp = curr + u1*d + u2*d`.
+                let opp = (curr.0 + (u1.0 + u2.0) * d, curr.1 + (u1.1 + u2.1) * d);
+                for &(u, v) in &arc_uv {
+                    // `(1, 0) -> p_start = opp - u2*d`; `(0, 1) -> p_end = opp - u1*d`.
+                    rounded.push((
+                        opp.0 - u2.0 * (d * u) - u1.0 * (d * v),
+                        opp.1 - u2.1 * (d * u) - u1.1 * (d * v),
+                    ));
+                }
+            } else {
+                // Circular fillet tangent to both edges at p_start and p_end
+                let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-0.999, 0.999);
+                let half_angle = dot.acos() * 0.5;
+                let tan_half = half_angle.tan();
+                let arc_r = d * tan_half;
+                // Bisector direction pointing inward
+                let bis = (u1.0 + u2.0, u1.1 + u2.1);
+                let bl = bis.0.hypot(bis.1);
+                if bl < 1e-6 {
+                    rounded.push(p_start);
+                    rounded.push(p_end);
+                    continue;
+                }
+                let dist_c = d / half_angle.cos();
+                let center = (
+                    curr.0 + (bis.0 / bl) * dist_c,
+                    curr.1 + (bis.1 / bl) * dist_c,
+                );
+                if segments >= 3 && arc_r > 1e-7 {
+                    // CCW outer loop: convex corner turns left (`u2 × u1 > 0`), concave turns right.
+                    let cross_z = u2.0 * u1.1 - u2.1 * u1.0;
+                    let same_sense = cross_z >= 0.0;
+                    fillet_cyls.push((
+                        AnalyticSurface::cylinder(Vec3::new(center.0, center.1, z_mid), Vec3::Z, arc_r),
+                        same_sense,
+                    ));
+                }
+                let a0 = (p_start.1 - center.1).atan2(p_start.0 - center.0);
+                let mut a1 = (p_end.1 - center.1).atan2(p_end.0 - center.0);
+                let mut da = a1 - a0;
+                while da > PI {
+                    da -= 2.0 * PI;
+                }
+                while da < -PI {
+                    da += 2.0 * PI;
+                }
+                a1 = a0 + da;
+                for s in 0..=segments {
+                    let t = (s as f64) / (segments as f64);
+                    let a = a0 + (a1 - a0) * t;
+                    rounded.push((center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
+                }
             }
         }
-    }
+        if !sharp {
+            return Some(poly.to_vec());
+        }
+        beveled_any = true;
+        let rounded = simplify_collinear_2d(&rounded, 1e-8);
+        (rounded.len() >= 3 && !poly_has_self_intersection_2d(&rounded)).then_some(rounded)
+    };
+    let rounded = round(&poly)?;
+    let holes = holes.iter().map(|h| round(h)).collect::<Option<Vec<_>>>()?;
     if !beveled_any {
-        return None;
-    }
-    let rounded = simplify_collinear_2d(&rounded, 1e-8);
-    if rounded.len() < 3 || poly_has_self_intersection_2d(&rounded) {
         return None;
     }
     for hole in &holes {

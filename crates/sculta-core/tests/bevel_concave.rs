@@ -3,7 +3,7 @@
 use sculta_core::boolean::has_self_intersections;
 use sculta_core::invariants::MeshInvariants;
 use sculta_core::ops::bevel_edges;
-use sculta_core::primitives::{make_box, make_extrude_2d};
+use sculta_core::primitives::make_extrude_2d;
 use sculta_core::EdgeSelector;
 
 #[test]
