@@ -6860,6 +6860,8 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
         for &fi in visible.iter().rev() {
             faces.swap_remove(fi);
         }
+        // The horizon was collected from a HashMap walk: order it so equal input gives equal buffers (#924).
+        horizon.sort_unstable();
         for (u, v) in horizon {
             let n = (pts[v] - pts[u]).cross(p - pts[u]);
             let nlen = n.len();
