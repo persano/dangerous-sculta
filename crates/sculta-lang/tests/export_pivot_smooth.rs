@@ -181,3 +181,21 @@ fn glb_carries_provenance_and_per_node_qa_extras() {
     assert_eq!(sculta["pivot"], "base");
     assert!((sculta["size"][2].as_f64().unwrap() - 40.0).abs() < 1e-9, "size is in model units");
 }
+
+#[test]
+fn copies_take_the_smoothing_of_the_scene() {
+    let count = |code: &str, deg: Option<f64>, name: &str| {
+        let mut s = run(code);
+        s.export_settings.smooth_deg = deg;
+        let json = glb_json(&s.export_scene_glb_bytes(true).unwrap());
+        vertex_count(&json, node(&json, name))
+    };
+    let part = "p = cyl(1, 1)\n";
+    let copies = "_c = cyl(1, 1)\ni = inst(_c, at=[(0,0,0),(3,0,0)])\n";
+    let flat_part = count(part, Some(0.0), "p");
+    let name = {
+        let json = glb_json(&run(copies).export_scene_glb_bytes(true).unwrap());
+        json["nodes"].as_array().unwrap().iter().find(|n| n["mesh"].is_u64()).unwrap()["name"].as_str().unwrap().to_string()
+    };
+    assert_eq!(flat_part, count(copies, Some(0.0), &name));
+}
