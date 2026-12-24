@@ -45,6 +45,9 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
     if n > 128 {
         return Err("nurbs exceeds 128 control points".into());
     }
+    if let Some(given) = weights.map(<[f64]>::len).filter(|&given| given != n) {
+        return Err(format!("nurbs needs one weight for each of its {n} control points (got {given})"));
+    }
     let p = degree.clamp(1, (n - 1).min(5));
     let segs = segs.clamp(4, 128);
 
@@ -544,8 +547,8 @@ pub fn make_extrude_2d_with_holes(
     if outer_in.len() < 3 {
         return Err("extrude2d requires at least 3 outer polygon points".into());
     }
-    if holes_in.len() > 32 {
-        return Err("extrude2d exceeds maximum of 32 holes".into());
+    if holes_in.len() > 512 {
+        return Err("extrude2d exceeds maximum of 512 holes".into());
     }
     let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
     if (z_hi - z_lo).abs() < 1e-6 {
@@ -1076,6 +1079,27 @@ pub fn make_sweep_advanced_with_up(
     )
 }
 
+/// How many corners further on each corner of `prof` lies once it is turned by `twist` radians.
+fn profile_shift(prof: &[(f64, f64)], twist: f64) -> Result<usize, String> {
+    let (s, c) = twist.sin_cos();
+    let turned: Vec<(f64, f64)> = prof.iter().map(|&(x, y)| (x * c - y * s, x * s + y * c)).collect();
+    let size = prof.iter().map(|p| p.0.hypot(p.1)).fold(0.0, f64::max);
+    let n = prof.len();
+    (0..n)
+        .find(|k| {
+            turned.iter().enumerate().all(|(j, p)| {
+                let q = prof[(j + k) % n];
+                (p.0 - q.0).hypot(p.1 - q.1) <= 1e-6 * size
+            })
+        })
+        .ok_or_else(|| {
+            format!(
+                "sweep: a closed path needs a twist that brings the profile back onto itself, such as 360 (got {})",
+                twist.to_degrees()
+            )
+        })
+}
+
 /// Full-featured 3D rail sweep supporting PCHIP `scales`, zero-scale watertight apexes,
 /// linear taper (`scale_end` down to `0`), progressive twist, upright reference `up`, and
 /// `flat`/`round`/`round_tip` end caps.
@@ -1149,6 +1173,9 @@ pub fn make_sweep_advanced_ex(
 
     let mut m = PolyMesh::new();
     let twist_rad = twist_deg.to_radians();
+    // On a loop the twisted profile must land on itself, each corner on the one `shift` further on.
+    let shift = if closed { profile_shift(&prof, twist_rad)? } else { 0 };
+    let twist_spans = if closed { n } else { n - 1 };
     let rings = crate::primitives::add_sweep_rings(
         &mut m,
         path,
@@ -1160,7 +1187,7 @@ pub fn make_sweep_advanced_ex(
             if (i == 0 && start_apex) || (i == n - 1 && end_apex) {
                 return vec![(0.0, 0.0)];
             }
-            let u = (i as f64) / ((n - 1).max(1) as f64);
+            let u = (i as f64) / (twist_spans.max(1) as f64);
             let sc = ring_scales[i];
             let (st, ct) = (twist_rad * u).sin_cos();
             prof.iter()
@@ -1175,8 +1202,10 @@ pub fn make_sweep_advanced_ex(
         let ni = (i + 1) % n;
         let a_apex = rings[i].len() == 1;
         let b_apex = rings[ni].len() == 1;
+        let turned = if ni == 0 { shift } else { 0 };
         for j in 0..np {
             let nj = (j + 1) % np;
+            let (to, to_next) = ((j + turned) % np, (nj + turned) % np);
             if a_apex {
                 m.add_face(
                     smallvec![rings[i][0], rings[ni][j], rings[ni][nj]],
@@ -1191,7 +1220,7 @@ pub fn make_sweep_advanced_ex(
                 );
             } else {
                 m.add_face(
-                    smallvec![rings[i][j], rings[ni][j], rings[ni][nj], rings[i][nj]],
+                    smallvec![rings[i][j], rings[ni][to], rings[ni][to_next], rings[i][nj]],
                     op_id,
                     Some("sweep"),
                 );
