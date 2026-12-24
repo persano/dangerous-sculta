@@ -4724,6 +4724,22 @@ impl Scene {
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
+        // Parts that meet may also end in the same plane, which flickers in real-time renderers (#927).
+        for c in contacts.iter().filter(|c| c.kind != ContactKind::Disjoint) {
+            let part = |n: &str| entries.iter().find(|e| e.name == n);
+            let (Some(a), Some(b)) = (part(&c.a), part(&c.b)) else { continue };
+            if let Some((area, n, p)) = crate::zfight::coplanar_clash(a.mesh(), b.mesh()) {
+                findings.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "COPLANAR_FACES".into(),
+                    part: format!("{}<->{}", c.a, c.b),
+                    message: format!(
+                        "{area:.4} of differently coloured faces share a plane, facing ({:.0}, {:.0}, {:.0}) near ({:.2}, {:.2}, {:.2}); they flicker in real-time renderers (offset one part)",
+                        n.x, n.y, n.z, p.x, p.y, p.z
+                    ),
+                });
+            }
+        }
         let floating = self.floating_groups(opts.contact_tolerance);
         for (g, line) in floating.iter().zip(self.floating_text(&floating)) {
             findings.push(LintFinding {

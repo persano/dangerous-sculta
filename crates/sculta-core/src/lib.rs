@@ -10,6 +10,7 @@
 //! - Native binary GLB (glTF 2.0 Y-up), analytic B-Rep STEP AP214, 3MF, OBJ, and binary STL export
 //! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
 
+mod zfight;
 pub mod analytic;
 mod bevel_pro;
 pub mod boolean;
