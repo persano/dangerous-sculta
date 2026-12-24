@@ -6807,6 +6807,7 @@ pub(crate) fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     fb.alpha.clear();
     // Every pixel was written by hand: no row is known to be background.
     fb.dirty_overflow = true;
+    fb.row_bounds_valid = false;
     encode_png(&fb)
 }
 
@@ -9010,5 +9011,15 @@ mod camera_tests {
             flat_away[0].abs_diff(smooth_away[0]) <= 15,
             "flat away pixel {flat_away:?} should match smooth away pixel {smooth_away:?} without .abs() brightening"
         );
+    }
+}
+
+#[cfg(test)]
+mod encode_png_rgb_tests {
+    #[test]
+    fn hand_written_pixels_survive_encoding() {
+        let (w, h) = (16u32, 8u32);
+        let png = |v: u8| super::encode_png_rgb(w, h, &vec![v; (w * h * 3) as usize]);
+        assert_ne!(png(0), png(200), "encoder ignored the pixel buffer");
     }
 }
