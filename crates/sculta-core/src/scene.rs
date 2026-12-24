@@ -4732,10 +4732,14 @@ impl Scene {
             }
         }
         // Parts that meet may also end in the same plane, which flickers in real-time renderers (#927).
+        let mut split = std::collections::HashMap::new();
         for c in contacts.iter().filter(|c| c.kind != ContactKind::Disjoint) {
             let part = |n: &str| entries.iter().find(|e| e.name == n);
             let (Some(a), Some(b)) = (part(&c.a), part(&c.b)) else { continue };
-            if let Some((area, n, p)) = crate::zfight::coplanar_clash(a.mesh(), b.mesh()) {
+            for e in [a, b] {
+                split.entry(e.name).or_insert_with(|| crate::zfight::tris(e.mesh()));
+            }
+            if let Some((area, n, p)) = crate::zfight::coplanar_clash(a.mesh(), &split[&a.name], b.mesh(), &split[&b.name]) {
                 findings.push(LintFinding {
                     severity: LintSeverity::Warn,
                     code: "COPLANAR_FACES".into(),

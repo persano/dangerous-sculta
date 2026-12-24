@@ -8,21 +8,28 @@ const COLOUR_GAP: f64 = 0.25;
 /// Face pairs beyond which the check is skipped: it is a hint, not worth seconds.
 const PAIR_CAP: usize = 4_000_000;
 
-struct Tri {
+pub(crate) struct Tri {
     p: [Vec3; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
     n: Vec3,
     rgb: [f64; 3],
 }
 
-fn tris(mesh: &PolyMesh) -> Vec<Tri> {
+/// Triangulate once per part: a board touches many parts.
+pub(crate) fn tris(mesh: &PolyMesh) -> Vec<Tri> {
     let m = mesh.triangulated();
     m.faces
         .iter()
         .enumerate()
         .map(|(fi, f)| {
             let c = m.materials.get(f.mat_id as usize).map_or([0.8; 4], |mat| mat.color);
+            let p = [m.verts[f.verts[0]], m.verts[f.verts[1]], m.verts[f.verts[2]]];
+            let c3 = p.map(Vec3::to_array);
             Tri {
-                p: [m.verts[f.verts[0]], m.verts[f.verts[1]], m.verts[f.verts[2]]],
+                p,
+                lo: [0, 1, 2].map(|k| c3[0][k].min(c3[1][k]).min(c3[2][k])),
+                hi: [0, 1, 2].map(|k| c3[0][k].max(c3[1][k]).max(c3[2][k])),
                 n: m.face_normal(fi),
                 rgb: [0, 1, 2].map(|k| f64::from(c[k]).powf(2.2)),
             }
@@ -86,20 +93,30 @@ fn shared(a: &Tri, b: &Tri) -> Option<(f64, Vec3)> {
 
 /// Total clashing area, with the facing and a point of its largest piece; `None` when it is
 /// too small to see (under a 2% square of the joint size).
-pub(crate) fn coplanar_clash(a: &PolyMesh, b: &PolyMesh) -> Option<(f64, Vec3, Vec3)> {
-    let mut joint = a.aabb();
-    let other = b.aabb();
+pub(crate) fn coplanar_clash(a: &PolyMesh, ta: &[Tri], b: &PolyMesh, tb: &[Tri]) -> Option<(f64, Vec3, Vec3)> {
+    let (box_a, other) = (a.aabb(), b.aabb());
+    let mut joint = box_a;
     joint.include(other.min);
     joint.include(other.max);
     let size = joint.size().len().max(1e-9);
     let (flat, min_area) = (1e-4 * size, 4e-4 * size * size);
-    let (ta, tb) = (tris(a), tris(b));
+    // Only triangles reaching into both parts' boxes can share area; sweep those along x.
+    let lo = [0, 1, 2].map(|k| box_a.min.to_array()[k].max(other.min.to_array()[k]) - flat);
+    let hi = [0, 1, 2].map(|k| box_a.max.to_array()[k].min(other.max.to_array()[k]) + flat);
+    let meets = |t: &Tri| (0..3).all(|k| t.lo[k] <= hi[k] && t.hi[k] >= lo[k]);
+    let ta: Vec<&Tri> = ta.iter().filter(|t| meets(t)).collect();
+    let mut tb: Vec<&Tri> = tb.iter().filter(|t| meets(t)).collect();
+    tb.sort_by(|x, y| x.lo[0].total_cmp(&y.lo[0]));
     if ta.len().saturating_mul(tb.len()) > PAIR_CAP {
         return None;
     }
     let (mut total, mut largest) = (0.0, None::<(f64, Vec3, Vec3)>);
     for x in &ta {
-        for y in &tb {
+        let end = tb.partition_point(|y| y.lo[0] <= x.hi[0]);
+        for y in &tb[..end] {
+            if (0..3).any(|k| y.lo[k] > x.hi[k] + flat || y.hi[k] < x.lo[k] - flat) {
+                continue;
+            }
             let gap: f64 = (0..3).map(|k| (x.rgb[k] - y.rgb[k]).powi(2)).sum();
             if gap.sqrt() < COLOUR_GAP
                 || x.n.dot(y.n) < 0.999
