@@ -66,6 +66,7 @@ version = "0.5.0"
 dependencies = [
  "sculta-core",
  "sculta-lang",
+ "sculta-views",
  "serde_json",
 ]
 
@@ -136,6 +137,15 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
+]
+
+[[package]]
+name = "sculta-views"
+version = "0.5.0"
+dependencies = [
+ "sculta-core",
+ "sculta-lang",
+ "serde_json",
 ]
 
 [[package]]

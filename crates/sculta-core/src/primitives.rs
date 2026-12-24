@@ -2569,19 +2569,8 @@ pub fn make_sweep_with_up(
     Ok(m)
 }
 
-/// Watertight 3D extruded block-stroke typography centered in XY, resting on z in [0, depth].
-/// Supports A-Z, 0-9, '-', '.', '_', ':' and spaces for embossed/debossed CAD labels.
-pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<PolyMesh, String> {
-    if text.trim().is_empty() {
-        return Err("text3d requires non-empty text".into());
-    }
-    if text.chars().count() > 64 {
-        return Err("text3d exceeds maximum of 64 characters".into());
-    }
-    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
-        return Err("text3d height and depth must be positive".into());
-    }
-    let glyph = |ch: char| -> [u8; 7] {
+/// 5x7 block glyph rows of the built-in text3d font, shared with the diagnostic views.
+pub(crate) fn text_glyph_5x7(ch: char) -> [u8; 7] {
         match ch.to_ascii_uppercase() {
             'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
             'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
@@ -2647,7 +2636,21 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             '$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
             _ => [0; 7],
         }
-    };
+}
+
+/// Watertight 3D extruded block-stroke typography centered in XY, resting on z in [0, depth].
+/// Supports A-Z, 0-9, '-', '.', '_', ':' and spaces for embossed/debossed CAD labels.
+pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<PolyMesh, String> {
+    if text.trim().is_empty() {
+        return Err("text3d requires non-empty text".into());
+    }
+    if text.chars().count() > 64 {
+        return Err("text3d exceeds maximum of 64 characters".into());
+    }
+    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
+        return Err("text3d height and depth must be positive".into());
+    }
+    let glyph = text_glyph_5x7;
 
     // Fold Latin-1 accented letters and digraphs into built-in ASCII glyphs (#761).
     let mut chars: Vec<char> = Vec::with_capacity(text.len());

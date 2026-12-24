@@ -99,6 +99,10 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 
 - `sculta doctor [--json]`: offline environment self-check reporting CLI version/platform, bundled `wasm/sculta.wasm` status, optional `node`/`npm` versions, and `SCULTA_MCP_ROOT` validation (using the same root rules as `sculta-mcp`). Missing optional tools are informational; an invalid `SCULTA_MCP_ROOT` reports an error and exits `1`.
 
+## `section`, `labels`, `diff` (opt-in)
+
+Native only, built with `cargo build --release -p sculta-cli --features views`; a default binary exits 2 with the build hint. Flags: `sculta help section|labels` and `sculta diff --help`. See [Agent feedback views](../feedback-views.md).
+
 ## Exit codes
 
 | Code | Meaning |

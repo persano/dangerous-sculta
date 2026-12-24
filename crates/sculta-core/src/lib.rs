@@ -11,6 +11,10 @@
 //! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
 
 mod zfight;
+pub mod label_view;
+pub mod scene_views;
+pub mod section_view;
+mod view_util;
 pub mod analytic;
 mod bevel_pro;
 pub mod boolean;

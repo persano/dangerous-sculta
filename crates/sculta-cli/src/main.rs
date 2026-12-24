@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 mod camera;
+#[cfg(feature = "views")]
+mod views;
 mod convert_cmd;
 mod ledger;
 
@@ -50,6 +52,9 @@ fn command_usage(cmd: &str) -> Option<String> {
         "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "doctor" => "[--json]".into(),
+        "section" => "--plane x|y|z[=OFFSET]|NX,NY,NZ@OFFSET [--scene|--part NAME] [--out cut.png] [--cutaway cut3d.png] [--view auto] [--json] [file|-]  (--features views)".into(),
+        "labels" => "[--scene|--part NAME] [--view VIEW] [--size PX] [--max-faces N] [--max-edges N] [--no-edges] [--out labels.png] [--json] [file|-]  (--features views)".into(),
+        "diff" => "<before> <after> --out diff.png [--sheet] [--json] [--scene] [--view VIEW] [--dir X,Y,Z] [--target X,Y,Z] [--frame-width W] [--size N|WxH] [--tol T]  (--features views)".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -61,7 +66,7 @@ fn print_help() {
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     let usage = [
         "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor",
-        "version",
+        "section", "labels", "diff", "version",
     ]
     .iter()
     .filter_map(|cmd| command_usage(cmd))
@@ -158,7 +163,9 @@ fn main() {
         .iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| is_help(arg));
-    if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag) {
+    // `diff --help` is printed by the diff front end itself, with its flags.
+    let own_help = cfg!(feature = "views") && cmd == "diff";
+    if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag && !own_help) {
         let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
         write_stdout_line(&format!(
@@ -313,6 +320,23 @@ fn main() {
                 process::exit(1);
             }
             return;
+        }
+        #[cfg(feature = "views")]
+        "section" | "labels" => {
+            views::run(&args);
+        }
+        #[cfg(feature = "views")]
+        "diff" => {
+            sculta_views::cli::run_diff("sculta", &args);
+            return;
+        }
+        #[cfg(not(feature = "views"))]
+        "section" | "labels" | "diff" => {
+            eprintln!(
+                "ERR: `sculta {}` needs the `views` feature: cargo build --release -p sculta-cli --features views",
+                args[0]
+            );
+            process::exit(2);
         }
         "spec" => {
             let mut dialect = Dialect::Pipe;

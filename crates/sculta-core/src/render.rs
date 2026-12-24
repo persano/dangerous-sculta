@@ -6791,6 +6791,25 @@ fn clear_row_outside(px_bytes: &mut [u8], old_nz: (usize, usize), new_lo: usize,
     }
 }
 
+/// PNG of a `width * height * 3` RGB8 buffer, for diagnostic images.
+pub fn encode_rgb_png(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return Err(format!("encode_png: {} bytes is not {width}x{height} RGB", rgb.len()));
+    }
+    Ok(encode_png_rgb(width as u32, height as u32, rgb))
+}
+
+pub(crate) fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    let mut fb = Framebuffer::empty();
+    fb.reset_for_frame(w as usize, h as usize, true, false, false);
+    fb.rgb.clear();
+    fb.rgb.extend_from_slice(rgb);
+    fb.alpha.clear();
+    // Every pixel was written by hand: no row is known to be background.
+    fb.dirty_overflow = true;
+    encode_png(&fb)
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines SIMD PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
 #[inline(never)]
