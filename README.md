@@ -1,3 +1,24 @@
+# Dangerous Sculta
+
+A fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) (v0.5.0) that collects fixes and features from the community's forks and open issues. The binary, crate and package names are unchanged, so it drops in for Sculta. Licence: GPL-3.0-or-later, as upstream.
+
+## Credits
+
+| From | Taken |
+| --- | --- |
+| [milnet01](https://github.com/milnet01/forma) (Anthony Schemel) | Cylinder colours after shallow cuts, blind pockets kept out of rim bevels, `repair()` patches inside the opening, scene smoothing on `inst()` copies, flat sides on many-sided polygons, several diagnostics |
+| [Phaired](https://github.com/Phaired/sculta) | `FLOATING_PART` warning for parts that rest on nothing |
+| [P1ayer-1](https://github.com/P1ayer-1/forma) (Noah Persaud) | `section`, `labels` and `diff` [views](docs/feedback-views.md), `&` selectors and edge coordinate thresholds |
+| [KerryChia](https://github.com/KerryChia/sculta) | Vertical-edge bevels around inner holes |
+| [onlinegill](https://github.com/onlinegill/forma) (Sukhpal Gill) | Polygon-cylinder fast path, workplane and joint checks (#917, #912, #913) |
+| [mixloom](https://github.com/mixloom/cadnap) | Concave-outline bevel test |
+
+Also here: `COPLANAR_FACES` warning (#927), deterministic convex hulls (#924).
+
+---
+
+The rest of this file is upstream's README.
+
 # Sculta
 
 **A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM, and MCP server.**

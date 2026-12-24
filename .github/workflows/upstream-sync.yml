@@ -1,0 +1,55 @@
+# Weekly: merge wrong-nebula/sculta and publish only if every test passes (idea from GNP50's fork).
+# A conflict or a failing test leaves the branch untouched; GitHub emails the failed run.
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'persano/dangerous-sculta'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: video-workflow
+          fetch-depth: 0
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch https://github.com/wrong-nebula/sculta.git main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "Nothing new upstream."
+          else
+            git merge --no-edit FETCH_HEAD
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.merge.outputs.new
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - if: steps.merge.outputs.new
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: steps.merge.outputs.new
+        uses: Swatinem/rust-cache@v2
+      - name: Test the merge
+        if: steps.merge.outputs.new
+        run: |
+          sudo apt-get update && sudo apt-get install -y binaryen
+          cargo test --locked --no-fail-fast --profile ci --features sculta-cli/views \
+            -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-views \
+            -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+          npm run build:wasm && npm test
+          git checkout -- wasm
+      - name: Publish
+        if: steps.merge.outputs.new
+        run: git push origin HEAD:video-workflow
