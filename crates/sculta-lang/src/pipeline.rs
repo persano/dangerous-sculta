@@ -1693,6 +1693,8 @@ struct Parser<'a> {
     stmts: usize,
     comp_steps: usize,
     join_bytes_left: usize,
+    /// Side counts of the `regpoly2d` outlines made so far: extruded, their sides stay flat.
+    polygon_sides: std::collections::BTreeSet<usize>,
     macro_depth: usize,
     macro_calls: usize,
     current_dir: Option<std::path::PathBuf>,
@@ -5583,7 +5585,7 @@ impl<'a> Parser<'a> {
                         return Err(format!("{ctx}: holes must be list of 2D polygons"));
                     }
                 }
-                if loops.len() == 1 && explicit_holes.is_empty() {
+                let mut mesh = if loops.len() == 1 && explicit_holes.is_empty() {
                     sculta_core::primitives::make_extrude_2d(&loops[0], z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 } else if loops.len() == 1 {
@@ -5599,7 +5601,9 @@ impl<'a> Parser<'a> {
                     loops.extend(explicit_holes);
                     sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
-                }
+                };
+                mesh.flatten_polygon_walls(&self.polygon_sides);
+                mesh
             }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
@@ -6686,6 +6690,7 @@ impl<'a> Parser<'a> {
                 let n = whole_count(get_num_any(0, &["n", "sides"], None)?, ctx)?;
                 let r = get_num_any(1, &["r", "radius"], None)?;
                 let rot = get_num_any(2, &["rot", "rotate"], Some(0.0))?;
+                self.polygon_sides.insert(n);
                 sculta_core::sketch2d::regpoly_2d(n, r, at, rot)
             }
         }
@@ -6847,6 +6852,7 @@ impl<'a> Parser<'a> {
                     sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 };
+                mesh.flatten_polygon_walls(&self.polygon_sides);
                 if let Some(rot) = kw.get_any(&["rot", "rotate"]) {
                     let rv = rot.as_vec3(&ctx)?;
                     mesh.rotate_deg(rv.x, rv.y, rv.z);
@@ -9165,6 +9171,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         stmts: 0,
         comp_steps: 0,
         join_bytes_left: MAX_JOIN_BYTES,
+        polygon_sides: Default::default(),
         macro_depth: 0,
         macro_calls: 0,
         current_dir: initial_dir,
