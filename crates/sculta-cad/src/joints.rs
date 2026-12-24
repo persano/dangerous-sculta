@@ -83,7 +83,39 @@ fn rotate_around_unit_axis(v: Vec3, axis: Vec3, rad: f64) -> Vec3 {
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
 }
 
-/// rigidly place `moving` so `child` frame aligns with `host` frame, then apply the joint DOF
+fn check_travel_limits(joint_name: &str, kind: &JointKind, lo: f64, hi: f64) -> Option<String> {
+    match *kind {
+        JointKind::Rigid => {
+            if lo.abs() > 1e-9 || hi.abs() > 1e-9 {
+                Some(format!(
+                    "rigid joint '{joint_name}' cannot travel across [{lo:.2}, {hi:.2}]"
+                ))
+            } else {
+                None
+            }
+        }
+        JointKind::Revolute { min_deg, max_deg } => {
+            if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
+                Some(format!(
+                    "revolute joint '{joint_name}' sweep [{lo:.1}°, {hi:.1}°] exceeds limits [{min_deg:.1}°, {max_deg:.1}°]"
+                ))
+            } else {
+                None
+            }
+        }
+        JointKind::Slider { min_dist, max_dist } => {
+            if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
+                Some(format!(
+                    "slider joint '{joint_name}' sweep [{lo:.3}, {hi:.3}] exceeds limits [{min_dist:.3}, {max_dist:.3}]"
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Rigidly place `moving` so `child` frame aligns with `host` frame, then apply the joint DOF
 /// (`dof_value` in degrees for `Revolute`, model length units for `Slider`, ignored for `Rigid`).
 pub fn place_by_joint(
     moving: &PolyMesh,
@@ -97,6 +129,19 @@ pub fn place_by_joint(
             "joint DOF value must be finite".into(),
         ));
     }
+    if let Some(msg) = check_travel_limits(&host.name, kind, dof_value, dof_value) {
+        return Err(CadError::InvalidOption(msg));
+    }
+    place_by_joint_unchecked(moving, host, child, kind, dof_value)
+}
+
+fn place_by_joint_unchecked(
+    moving: &PolyMesh,
+    host: &JointFrame,
+    child: &JointFrame,
+    kind: &JointKind,
+    dof_value: f64,
+) -> Result<PolyMesh> {
     let (ho, hx, hy, hz) = host.orthonormal_basis()?;
     let (co, cx, cy, cz) = child.orthonormal_basis()?;
 
@@ -227,47 +272,16 @@ pub fn evaluate_joint_motion(
 
     // Check travel limits first.
     let (lo, hi) = (start.min(end), start.max(end));
-    let limit_violation = match joint.kind {
-        JointKind::Rigid => {
-            if lo.abs() > 1e-9 || hi.abs() > 1e-9 {
-                Some(format!(
-                    "rigid joint '{}' cannot travel across [{lo:.2}, {hi:.2}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Revolute { min_deg, max_deg } => {
-            if lo < min_deg - 1e-9 || hi > max_deg + 1e-9 {
-                Some(format!(
-                    "revolute joint '{}' sweep [{lo:.1}°, {hi:.1}°] exceeds limits [{min_deg:.1}°, {max_deg:.1}°]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-        JointKind::Slider { min_dist, max_dist } => {
-            if lo < min_dist - 1e-9 || hi > max_dist + 1e-9 {
-                Some(format!(
-                    "slider joint '{}' sweep [{lo:.3}, {hi:.3}] exceeds limits [{min_dist:.3}, {max_dist:.3}]",
-                    joint.name
-                ))
-            } else {
-                None
-            }
-        }
-    };
+    let limit_violation = check_travel_limits(&joint.name, &joint.kind, lo, hi);
 
     let mut bearing_ignored = Vec::new();
-    let mut active_obstacles: Vec<(&str, &PolyMesh)> = Vec::new();
+    let mut active_obstacles: Vec<(&str, &PolyMesh, bool)> = Vec::new();
     for (name, mesh) in obstacles {
-        if bearing_parts.iter().any(|b| b == name) {
+        let is_bearing = bearing_parts.iter().any(|b| b == name);
+        if is_bearing {
             bearing_ignored.push(name.clone());
-        } else {
-            active_obstacles.push((name.as_str(), *mesh));
         }
+        active_obstacles.push((name.as_str(), *mesh, is_bearing));
     }
 
     let mut min_clearance = f64::INFINITY;
@@ -278,9 +292,24 @@ pub fn evaluate_joint_motion(
     for i in 0..=steps {
         let t = (i as f64) / (steps as f64);
         let val = start + (end - start) * t;
-        let posed = place_by_joint(moving, &joint.host, &joint.child, &joint.kind, val)?;
-        for &(obs_name, obs_mesh) in &active_obstacles {
+        let posed = place_by_joint_unchecked(moving, &joint.host, &joint.child, &joint.kind, val)?;
+        for &(obs_name, obs_mesh, is_bearing) in &active_obstacles {
             let rep = sculta_core::spatial::clearance(&posed, obs_mesh);
+            if is_bearing {
+                // Waive minimum gap / flush contact for bearing parts, but still catch penetration (#913).
+                if rep.intersecting {
+                    let c = -1e-3;
+                    if c < min_clearance {
+                        min_clearance = c;
+                        worst_value = val;
+                    }
+                    if first_failing_value.is_none() {
+                        first_failing_value = Some(val);
+                        colliding_obstacle = Some(obs_name.to_string());
+                    }
+                }
+                continue;
+            }
             let c = if rep.intersecting {
                 -1e-3
             } else if rep.flush_contact {
