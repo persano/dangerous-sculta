@@ -5141,6 +5141,12 @@ impl<'a> Parser<'a> {
                 FaceSelector::parse_simple(b).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Str(format!("between:{a},{b}")));
             }
+            // With a face name, the edges of that face; with a part, the placing op below.
+            "on" if kw.is_empty() && matches!(pos.as_slice(), [Val::Str(_)]) => {
+                let face = pos[0].as_str(&ctx)?;
+                FaceSelector::parse_simple(face).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Str(format!("on:{face}")));
+            }
             "slope" => {
                 let min_deg = kw.get_any(&["min", "min_deg"]).or(pos.first())
                     .ok_or_else(|| format!("{ctx}: missing min_deg (e.g. slope(55, 90))"))?
