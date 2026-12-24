@@ -402,3 +402,112 @@ fn issue_888_end_to_end_mechanical_cad_benchmark_suite() {
     });
     assert!(report["analytic_step_ready"].as_bool().unwrap());
 }
+
+#[test]
+fn issue_912_concave_pad_workplane_invariant_under_vertex_rotation() {
+    let base_pts = vec![
+        (6.0, 0.0),
+        (6.0, 1.0),
+        (2.0, 1.0),
+        (2.0, 4.0),
+        (0.0, 4.0),
+        (0.0, 0.0),
+    ];
+    let rad = 20.0_f64.to_radians();
+    let (s, c) = rad.sin_cos();
+    let rot_x = |p: Vec3| Vec3::new(p.x, p.y * c - p.z * s, p.y * s + p.z * c);
+    let expected_origin = rot_x(Vec3::new(2.0, 1.5, 6.0));
+    let expected_area = 12.0;
+
+    for shift in 0..base_pts.len() {
+        let mut pts = base_pts.clone();
+        pts.rotate_left(shift);
+        let mut mesh = sculta_core::primitives::make_extrude_2d(&pts, 0.0, 6.0, 1)
+            .expect("extrude concave L-pad failed");
+        mesh.rotate_deg(20.0, 0.0, 0.0);
+        let mut scene = Scene::new();
+        scene.set_part("pad", mesh).unwrap();
+
+        let reference = FaceReference {
+            id: "pad_top".into(),
+            part: "pad".into(),
+            face_tag: Some("top".into()),
+            expected_normal: Some([0.0, -s, c]),
+            normal_tol_deg: 10.0,
+            anchor_hint: Some([expected_origin.x, expected_origin.y, expected_origin.z]),
+            edge_axis_hint: Some([1.0, 0.0, 0.0]),
+            dependent_features: vec![],
+        };
+        let wp = match resolve_face_reference(&scene, &reference) {
+            ReferenceStatus::Resolved { workplane } => workplane,
+            other => panic!("shift {shift}: expected Resolved, got {other:?}"),
+        };
+        assert!(
+            (wp.area - expected_area).abs() < 1e-6,
+            "shift {shift}: expected area {expected_area}, got {}",
+            wp.area
+        );
+        let orig = Vec3::new(wp.origin[0], wp.origin[1], wp.origin[2]);
+        assert!(
+            (orig - expected_origin).len() < 1e-6,
+            "shift {shift}: expected origin {expected_origin:?}, got {orig:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_913_slider_bearing_penetration_and_place_by_joint_limits() {
+    let mut carriage = sculta_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    carriage.translate(Vec3::new(0.0, 0.0, 0.0));
+    let mut rail = sculta_core::primitives::make_box(3.0, 3.0, 1.0, 2);
+    rail.translate(Vec3::new(0.0, 0.0, 1.5));
+
+    let slider = JointSpec {
+        name: "rail_slide".into(),
+        host: JointFrame {
+            name: "host".into(),
+            part: "rail".into(),
+            origin: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            ref_dir: [1.0, 0.0, 0.0],
+        },
+        child: JointFrame {
+            name: "child".into(),
+            part: "carriage".into(),
+            origin: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            ref_dir: [1.0, 0.0, 0.0],
+        },
+        kind: JointKind::Slider {
+            min_dist: 0.0,
+            max_dist: 4.0,
+        },
+    };
+
+    let rep = evaluate_joint_motion(
+        &carriage,
+        &slider,
+        &[("rail".into(), &rail)],
+        0.0,
+        2.0,
+        4,
+        0.1,
+        &["rail".into()],
+    )
+    .expect("slider sweep failed");
+    assert!(!rep.clear, "expected penetration into bearing rail to fail");
+    assert_eq!(rep.first_failing_value, Some(0.5));
+    assert_eq!(rep.colliding_obstacle.as_deref(), Some("rail"));
+
+    // place_by_joint must enforce the same travel limits as evaluate_joint_motion.
+    let rev = JointKind::Revolute {
+        min_deg: 0.0,
+        max_deg: 110.0,
+    };
+    let err = place_by_joint(&carriage, &slider.host, &slider.child, &rev, 120.0)
+        .expect_err("expected out-of-range angle to be rejected");
+    assert!(
+        err.to_string().contains("exceeds limits"),
+        "unexpected error: {err}"
+    );
+}

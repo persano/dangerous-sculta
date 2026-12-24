@@ -723,32 +723,6 @@ pub(crate) fn tag_extrude_2d_loop_surfaces(
     let z_mid = 0.5 * (z_lo + z_hi);
     let mut tagged = vec![false; k];
 
-    // Fast path: full closed circular loop (e.g. circle2d with >= 8 segments).
-    if k >= 8 {
-        if let Some((cx, cy, r)) = circumcircle_2d(pts[0], pts[k / 3], pts[(2 * k) / 3]) {
-            let tol = 1e-5 * r.max(1.0);
-            let all_on = pts
-                .iter()
-                .all(|&(x, y)| ((x - cx).hypot(y - cy) - r).abs() <= tol);
-            if all_on {
-                let area = poly_area_2d(pts);
-                let same_sense = area > 0.0;
-                let sid = m.add_surface(AnalyticSurface::cylinder(
-                    Vec3::new(cx, cy, z_mid),
-                    Vec3::Z,
-                    r,
-                ));
-                let sr = SurfaceRef::new(sid, same_sense);
-                for f in m.faces.iter_mut().skip(face_start).take(k) {
-                    f.surface = Some(sr);
-                }
-                return;
-            }
-        }
-    }
-
-    // General path: detect maximal circular arc runs of >= 3 consecutive chords (e.g. rect2d(r=),
-    // fillet2d, slot2d, or cut2d(circle2d) notches).
     let edge_dir = |i: usize| -> (f64, f64, f64) {
         let a = pts[i];
         let b = pts[(i + 1) % k];
@@ -772,6 +746,54 @@ pub(crate) fn tag_extrude_2d_loop_surfaces(
 
     let min_ang = 0.5_f64.to_radians();
     let max_ang = 30.0_f64.to_radians();
+
+    // Fast path: full closed circular loop (e.g. circle2d with >= 12 segments).
+    // Require uniform side lengths and every turn within (0, 30°] so polygons like
+    // octagons (45° turns) and D-shapes/half-discs fall through to the general path (#917).
+    if k >= 8 {
+        if let Some((cx, cy, r)) = circumcircle_2d(pts[0], pts[k / 3], pts[(2 * k) / 3]) {
+            let tol = 1e-5 * r.max(1.0);
+            let all_on = pts
+                .iter()
+                .all(|&(x, y)| ((x - cx).hypot(y - cy) - r).abs() <= tol);
+            if all_on {
+                let mut min_len = f64::INFINITY;
+                let mut max_len = 0.0_f64;
+                let mut turns_ok = true;
+                for i in 0..k {
+                    let (_, _, len) = edge_dir(i);
+                    if len <= 1e-12 {
+                        turns_ok = false;
+                        break;
+                    }
+                    min_len = min_len.min(len);
+                    max_len = max_len.max(len);
+                    let ang = turn_angle(i).abs();
+                    if ang < min_ang || ang > max_ang {
+                        turns_ok = false;
+                        break;
+                    }
+                }
+                if turns_ok && max_len <= 1.25 * min_len {
+                    let area = poly_area_2d(pts);
+                    let same_sense = area > 0.0;
+                    let sid = m.add_surface(AnalyticSurface::cylinder(
+                        Vec3::new(cx, cy, z_mid),
+                        Vec3::Z,
+                        r,
+                    ));
+                    let sr = SurfaceRef::new(sid, same_sense);
+                    for f in m.faces.iter_mut().skip(face_start).take(k) {
+                        f.surface = Some(sr);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // General path: detect maximal circular arc runs of >= 3 consecutive chords (e.g. rect2d(r=),
+    // fillet2d, slot2d, or cut2d(circle2d) notches).
 
     for seed in 0..k {
         if tagged[seed] {

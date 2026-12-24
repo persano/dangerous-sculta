@@ -222,7 +222,7 @@ fn extract_planar_patches(mesh: &PolyMesh) -> Vec<PlanarPatch> {
         for k in 1..f.verts.len() - 1 {
             let a = mesh.verts[f.verts[k]] - p0;
             let b = mesh.verts[f.verts[k + 1]] - p0;
-            let tri_a = 0.5 * a.cross(b).len();
+            let tri_a = 0.5 * a.cross(b).dot(n);
             area += tri_a;
             c += (p0 + mesh.verts[f.verts[k]] + mesh.verts[f.verts[k + 1]]) * (tri_a / 3.0);
         }
