@@ -27,7 +27,7 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
         }
     }
 }
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--allow-floating] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str =
     "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]";
 const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
@@ -91,6 +91,8 @@ fn print_help() {
            --contact-tolerance L Absolute NEAR_GAP window in model units\n\
                                  (default: {general_gap:e} * each pair's bounding-box diagonal, {mechanical_gap:e} with --profile mechanical|print)\n\
            --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
+           --allow-floating      Silence the WARN for parts touching neither the rest nor the ground\n\
+                                 (checked on every --scene export/render; for exploded views)\n\
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
            --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
@@ -708,6 +710,7 @@ fn main() {
     let mut report_disjoint = false;
     let mut as_json = false;
     let mut export_scene = false;
+    let mut allow_floating = false;
     let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut render_paths: Vec<PathBuf> = Vec::new();
     let mut draw_paths: Vec<PathBuf> = Vec::new();
@@ -983,6 +986,10 @@ fn main() {
                 report_disjoint = true;
                 i += 1;
             }
+            "--allow-floating" => {
+                allow_floating = true;
+                i += 1;
+            }
             "--json" => {
                 as_json = true;
                 i += 1;
@@ -1138,6 +1145,14 @@ fn main() {
                         "NOTE: --scene includes {} consumed helper part(s) [{}]; prefix helpers with '_' or call del() to omit them from multi-part exports.",
                         helpers.len(),
                         helpers.join(", ")
+                    );
+                }
+            }
+            if export_scene && wrote_any && !allow_floating {
+                let groups = scene.floating_groups(contact_tolerance);
+                for line in scene.floating_text(&groups) {
+                    eprintln!(
+                        "WARN: floating: {line}. Seat it with on()/align(); --allow-floating if the scene is meant exploded."
                     );
                 }
             }

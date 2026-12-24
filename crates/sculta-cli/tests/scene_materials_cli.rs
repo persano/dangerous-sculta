@@ -248,6 +248,8 @@ fn test_native_cli_multipart_scene_ergonomics_and_spec() {
         .args([
             "eval",
             "--scene",
+            // the steam hangs in the air on purpose: no floating-part warning
+            "--allow-floating",
             "--out",
             scene_obj.to_str().unwrap(),
             "--render",

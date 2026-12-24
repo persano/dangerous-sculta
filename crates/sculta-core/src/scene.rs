@@ -4159,6 +4159,142 @@ impl Scene {
     }
 
     /// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly contact graph.
+    /// Groups of parts that touch neither the rest of the scene nor the ground (the lowest
+    /// level of the scene), e.g. legs modelled 6 cm under the seat they should carry. Bounding
+    /// boxes stand for the parts, so a reported gap is real (boxes apart means meshes apart);
+    /// parts whose boxes meet but meshes do not are left to `lint`'s contact graph. `tol` is the
+    /// largest gap still counted as contact (default `1e-3` × scene diagonal). Each group names
+    /// its parts, the nearest part outside it and the gap; sorted by gap, largest first.
+    pub fn floating_groups(&self, tol: Option<f64>) -> Vec<FloatingGroup> {
+        let mut boxes: Vec<(&str, Aabb)> = Vec::new();
+        for (name, part) in &self.parts {
+            if !self.meta.consumed_operands.contains(name.as_str()) {
+                let bb = Aabb {
+                    min: Vec3::from_array(part.inv.bbox_min),
+                    max: Vec3::from_array(part.inv.bbox_max),
+                };
+                if bb.is_valid() {
+                    boxes.push((name.as_str(), bb));
+                }
+            }
+        }
+        for list in self.instances.values() {
+            let Some(first) = list.first() else { continue };
+            let local = first.mesh.aabb();
+            for inst in list {
+                boxes.push((inst.name.as_str(), inst.trs.transform_aabb(local)));
+            }
+        }
+        // a pairwise pass: keep it for scenes of human size
+        if boxes.len() < 2 || boxes.len() > 4000 {
+            return Vec::new();
+        }
+        let mut all = Aabb::empty();
+        for (_, b) in &boxes {
+            all.include(b.min);
+            all.include(b.max);
+        }
+        let tol = tol.unwrap_or(1e-3 * all.size().len()).max(1e-12);
+        let n = boxes.len();
+        let mut root: Vec<usize> = (0..n).collect();
+        fn find(r: &mut [usize], mut i: usize) -> usize {
+            while r[i] != i {
+                r[i] = r[r[i]];
+                i = r[i];
+            }
+            i
+        }
+        for i in 0..n {
+            for j in i + 1..n {
+                if boxes[i].1.overlaps(&boxes[j].1, tol) {
+                    let (a, b) = (find(&mut root, i), find(&mut root, j));
+                    root[a] = b;
+                }
+            }
+        }
+        let comp: Vec<usize> = (0..n).map(|i| find(&mut root, i)).collect();
+        // a group resting on the ground plane (scene min z) stands on its own
+        let grounded: std::collections::HashSet<usize> = (0..n)
+            .filter(|&i| boxes[i].1.min.z <= all.min.z + tol)
+            .map(|i| comp[i])
+            .collect();
+        let gap = |a: &Aabb, b: &Aabb| {
+            let d = |lo0: f64, hi0: f64, lo1: f64, hi1: f64| (lo1 - hi0).max(lo0 - hi1).max(0.0);
+            Vec3::new(
+                d(a.min.x, a.max.x, b.min.x, b.max.x),
+                d(a.min.y, a.max.y, b.min.y, b.max.y),
+                d(a.min.z, a.max.z, b.min.z, b.max.z),
+            )
+            .len()
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..n {
+            let c = comp[i];
+            if grounded.contains(&c) || !seen.insert(c) {
+                continue;
+            }
+            let mut parts: Vec<String> =
+                (0..n).filter(|&k| comp[k] == c).map(|k| boxes[k].0.to_string()).collect();
+            parts.sort();
+            let mut best: Option<(f64, usize, usize)> = None;
+            for a in (0..n).filter(|&k| comp[k] == c) {
+                for b in (0..n).filter(|&k| comp[k] != c) {
+                    let g = gap(&boxes[a].1, &boxes[b].1);
+                    if best.is_none_or(|x| g < x.0) {
+                        best = Some((g, a, b));
+                    }
+                }
+            }
+            let Some((g, a, b)) = best else { continue };
+            let (ba, bb) = (&boxes[a].1, &boxes[b].1);
+            let side = if ba.min.z >= bb.max.z - tol {
+                "above"
+            } else if ba.max.z <= bb.min.z + tol {
+                "under"
+            } else {
+                "beside"
+            };
+            out.push(FloatingGroup {
+                parts,
+                part: boxes[a].0.to_string(),
+                nearest: boxes[b].0.to_string(),
+                side,
+                gap: g,
+            });
+        }
+        out.sort_by(|a, b| b.gap.total_cmp(&a.gap).then_with(|| a.parts.cmp(&b.parts)));
+        out
+    }
+
+    /// One line per floating group, e.g. `ceinture, dossier (2 parts) float 57 mm above pied_0`.
+    pub fn floating_text(&self, groups: &[FloatingGroup]) -> Vec<String> {
+        groups
+            .iter()
+            .map(|g| {
+                let shown: Vec<&str> = g.parts.iter().take(6).map(String::as_str).collect();
+                let more = if g.parts.len() > 6 { ", …" } else { "" };
+                let count = if g.parts.len() > 1 {
+                    format!(" ({} parts)", g.parts.len())
+                } else {
+                    String::new()
+                };
+                let gap = match self.unit {
+                    Unit::Inch | Unit::Foot => format!("{:.3} {}", g.gap, self.unit.symbol()),
+                    u => format!("{:.0} mm", g.gap * u.meters_per_unit() * 1000.0),
+                };
+                format!(
+                    "{}{more}{count} {} on nothing (neither the rest of the scene nor the ground): {} is {gap} {} {}",
+                    shown.join(", "),
+                    if g.parts.len() > 1 { "rest" } else { "rests" },
+                    g.part,
+                    g.side,
+                    g.nearest
+                )
+            })
+            .collect()
+    }
+
     pub fn lint(&self, opts: crate::invariants::LintOptions) -> crate::invariants::LintReport {
         use crate::invariants::{lint_part, LintFinding, LintReport, LintSeverity};
         use crate::spatial::{ContactKind, PartContact};
@@ -4588,6 +4724,15 @@ impl Scene {
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
+        let floating = self.floating_groups(opts.contact_tolerance);
+        for (g, line) in floating.iter().zip(self.floating_text(&floating)) {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "FLOATING_PART".into(),
+                part: g.part.clone(),
+                message: format!("{line}; seat it with on()/align() (or `eval --allow-floating` for an exploded scene)"),
+            });
+        }
         if skipped > 0 {
             let counts = if truncated {
                 format!("{PAIR_BUDGET} candidate pairs checked, at least {skipped} skipped")
@@ -4612,6 +4757,20 @@ impl Scene {
             contacts,
         }
     }
+}
+
+/// Parts that touch neither the rest of the scene nor the ground; see [`Scene::floating_groups`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct FloatingGroup {
+    /// Every part (or instance) of the group, sorted.
+    pub parts: Vec<String>,
+    /// The part of the group closest to the rest, and that nearest part outside it.
+    pub part: String,
+    pub nearest: String,
+    /// Where `part` is relative to `nearest`: `above`, `under` or `beside`.
+    pub side: &'static str,
+    /// Gap between their bounding boxes, in model units.
+    pub gap: f64,
 }
 
 #[cfg(test)]

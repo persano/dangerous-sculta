@@ -519,10 +519,14 @@ fn export_single_path(
                 .export_scene_path(&path)
                 .map_err(|e| format!("ERR: {e}"))?;
             scene.mark_exported();
-            let msg = format!(
+            let mut msg = format!(
                 "OK exported multi-node scene '{p}' ({byte_len} bytes, parts={})",
                 scene.part_names().len()
             );
+            // parts that touch neither the rest nor the ground: legs left under a seat, etc.
+            for line in scene.floating_text(&scene.floating_groups(None)) {
+                msg.push_str(&format!("\nWARN floating: {line}; seat it with on()/align()"));
+            }
             Ok((msg, None))
         }
     } else if ext == "svg" {

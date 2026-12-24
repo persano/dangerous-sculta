@@ -119,6 +119,7 @@ Use the opt-in native Rust addon [`sculta-print`](../../contribute/sculta-print.
 | Code | Severity | Reported when |
 | --- | --- | --- |
 | `INVALID_SOLID` | warn | The part is open or non-manifold, has inconsistent winding or non-finite vertices, or has negligible volume. Lint skips the other per-part checks. |
+| `FLOATING_PART` | warn | A part (or group) touches neither the rest of the scene nor the ground. Seat it with `on()`/`align()`, or pass `eval --allow-floating` for an exploded view. |
 | `FLOATING_SHELL` | warn | A part has more disconnected bodies than expected. Lint allows one body per placement, including copies in linear and radial patterns with `union=false`. It excludes sealed cavities and exempts parts made entirely of `text3d`. |
 | `DEGENERATE_FACES` | warn | More than 0.5% of the part's faces are slivers (all profiles). |
 | `THIN_WALL` | warn | The wall thickness estimate `2 * volume / area` is under 0.5% / 0.5% / 1% of the bounding box diagonal. |

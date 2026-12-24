@@ -244,3 +244,41 @@ fn issue_849_public_mesh_list_warns_even_when_empty_scene_export_fails() {
         );
     }
 }
+
+#[test]
+fn scene_export_warns_about_floating_parts_unless_allowed() {
+    // the seat floats 5 cm above its legs; the lamp beside rests on the ground and is fine
+    let src = "seat = box(0.8, 0.8, 0.2) | move(0, 0, 0.25)\n\
+               leg = box(0.05, 0.05, 0.1) | move(0, 0, 0.05)\n\
+               lamp = box(0.2, 0.2, 0.5) | move(2, 0, 0.25)\n";
+    let out = tmp_glb("floating");
+    let (code, err) = run_sculta(&["eval", "--scene", "--out", out.to_str().unwrap(), "-"], src);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("WARN: floating: seat rests on nothing") && err.contains("seat is 50 mm above leg"),
+        "{err}"
+    );
+    assert!(!err.contains("lamp"), "a part on the ground is not floating: {err}");
+    let (code, err) =
+        run_sculta(&["eval", "--scene", "--allow-floating", "--out", out.to_str().unwrap(), "-"], src);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("floating"), "{err}");
+    let fixed = src.replace("move(0, 0, 0.25)", "move(0, 0, 0.2)");
+    let (code, err) = run_sculta(&["eval", "--scene", "--out", out.to_str().unwrap(), "-"], &fixed);
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("floating"), "seated on its leg: {err}");
+    let _ = std::fs::remove_file(&out);
+    let (_, lint) = {
+        let o = Command::new(env!("CARGO_BIN_EXE_sculta"))
+            .args(["lint", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut o = o;
+        o.stdin.take().expect("stdin").write_all(src.as_bytes()).expect("write");
+        let r = o.wait_with_output().expect("wait");
+        (r.status.code(), String::from_utf8_lossy(&r.stdout).into_owned())
+    };
+    assert!(lint.contains("[WARN|FLOATING_PART] seat:"), "{lint}");
+}
