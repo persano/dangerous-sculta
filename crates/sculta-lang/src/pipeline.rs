@@ -1697,6 +1697,8 @@ struct Parser<'a> {
     stmts: usize,
     comp_steps: usize,
     join_bytes_left: usize,
+    /// Side counts of the `regpoly2d` outlines made so far: extruded, their sides stay flat.
+    polygon_sides: std::collections::BTreeSet<usize>,
     macro_depth: usize,
     macro_calls: usize,
     current_dir: Option<std::path::PathBuf>,
@@ -5565,7 +5567,11 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
-            "extrude2d" => eval_extrude2d_call(&pos, &kw, op_id, &ctx)?,
+            "extrude2d" => {
+                let mut mesh = eval_extrude2d_call(&pos, &kw, op_id, &ctx)?;
+                mesh.flatten_polygon_walls(&self.polygon_sides);
+                mesh
+            }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
@@ -6651,6 +6657,7 @@ impl<'a> Parser<'a> {
                 let n = whole_count(get_num_any(0, &["n", "sides"], None)?, ctx)?;
                 let r = get_num_any(1, &["r", "radius"], None)?;
                 let rot = get_num_any(2, &["rot", "rotate"], Some(0.0))?;
+                self.polygon_sides.insert(n);
                 sculta_core::sketch2d::regpoly_2d(n, r, at, rot)
             }
         }
@@ -6811,6 +6818,7 @@ impl<'a> Parser<'a> {
                         .map_err(|e| format!("{ctx}: {e}"))?
                 };
                 sculta_core::curves::orient_extrude_2d_plane(&mut mesh, plane);
+                mesh.flatten_polygon_walls(&self.polygon_sides);
                 if let Some(rot) = kw.get_any(&["rot", "rotate"]) {
                     let rv = rot.as_vec3(&ctx)?;
                     mesh.rotate_deg(rv.x, rv.y, rv.z);
@@ -9347,6 +9355,7 @@ pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate:
         stmts: 0,
         comp_steps: 0,
         join_bytes_left: MAX_JOIN_BYTES,
+        polygon_sides: Default::default(),
         macro_depth: 0,
         macro_calls: 0,
         current_dir: initial_dir,
