@@ -28,7 +28,11 @@ jobs:
           if git merge-base --is-ancestor FETCH_HEAD HEAD; then
             echo "Nothing new upstream."
           else
-            git merge --no-edit FETCH_HEAD
+            # the committed WASM is rebuilt below, so a conflict in that binary alone is not one
+            if ! git merge --no-edit FETCH_HEAD; then
+              test "$(git diff --name-only --diff-filter=U)" = wasm/sculta.wasm
+              git checkout --theirs wasm/sculta.wasm && git add wasm/sculta.wasm && git commit --no-edit
+            fi
             echo "new=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.merge.outputs.new
@@ -49,7 +53,7 @@ jobs:
             -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-views \
             -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
           npm run build:wasm && npm test
-          git checkout -- wasm
+          git diff --quiet wasm || git commit -qm "build: WASM from this fork's sources" wasm
       - name: Publish
         if: steps.merge.outputs.new
         run: git push origin HEAD:video-workflow
