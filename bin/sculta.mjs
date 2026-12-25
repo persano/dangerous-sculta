@@ -62,6 +62,7 @@ async function preloadLocalAssets(session, code, seen = new Set(), depth = 0) {
       if (!info.isFile() || info.size > MAX_IMPORT_BYTES) continue;
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
+      if (m[3] !== key) session.insertAsset(m[3], bytes); // the engine looks up the string as written (`C:\\x`)
       if (fnName === "include") {
         await preloadLocalAssets(session, bytes.toString("utf-8"), seen, depth + 1);
       }
@@ -256,9 +257,11 @@ async function main() {
           usageErr(err instanceof Error ? err.message : String(err));
         }
       }
-      session.insertAsset(filePath, bytes);
+      // Pipe strings keep backslashes as written, so a Windows path would not match its asset key.
+      const key = filePath.replaceAll("\\", "/");
+      session.insertAsset(key, bytes);
       const yupArg = yup === null ? "" : `, yup=${yup ? "true" : "false"}`;
-      const obs = session.eval(`mesh = load(${JSON.stringify(filePath)}${yupArg})`, {
+      const obs = session.eval(`mesh = load(${JSON.stringify(key)}${yupArg})`, {
         dialect: "pipe",
         strict: false,
       });

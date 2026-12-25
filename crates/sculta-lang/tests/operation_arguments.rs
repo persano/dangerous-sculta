@@ -3,6 +3,11 @@ use sculta_core::primitives::make_box;
 use sculta_core::{EdgeSelector, Scene};
 use sculta_lang::{eval_script, Dialect};
 
+// Our floating-pieces warning is not what these tests are about (their scenes are disjoint on purpose).
+fn own(w: &[String]) -> Vec<String> {
+    w.iter().filter(|w| !w.contains("Floating pieces")).cloned().collect()
+}
+
 #[test]
 fn invalid_mesh_arguments_report_the_parameter() {
     for (op, needle) in [
@@ -53,7 +58,7 @@ fn issue_774_777_named_mesh_list_warns_and_notes_shadowed_part() {
         "posts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]",
     )
     .unwrap();
-    let w = obs.warnings.join(" | ");
+    let w = own(&obs.warnings).join(" | ");
     assert!(
         w.contains("'posts' holds a list of meshes") && w.contains("posts = union([...])"),
         "{w}"
@@ -68,7 +73,7 @@ fn issue_774_777_named_mesh_list_warns_and_notes_shadowed_part() {
         "posts = box(4, 5, 6, at=(30, 0, 0))\nposts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]",
     )
     .unwrap();
-    let w = obs.warnings.join(" | ");
+    let w = own(&obs.warnings).join(" | ");
     assert!(
         w.contains("the earlier part 'posts' is still in the scene and will be exported"),
         "{w}"
@@ -82,7 +87,7 @@ fn issue_774_777_named_mesh_list_warns_and_notes_shadowed_part() {
         "_posts = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(3)]\nxs = [1, 2]\nmerged = [box(1, 1, 1), box(1, 1, 1, at=(2, 0, 0))] | flat()\nplate = box(5, 1, 0.2) | add(_posts)",
     )
     .unwrap();
-    assert!(obs.warnings.is_empty(), "{:?}", obs.warnings);
+    assert!(own(&obs.warnings).is_empty(), "{:?}", own(&obs.warnings));
 }
 
 #[test]
@@ -127,16 +132,16 @@ c = box(1, 1, 1, at=(6, 0, 0)) | vcolor(color=(255, 128, 0))"#,
 fn issue_765_text3d_warns_on_lowercase_and_stays_silent_on_uppercase() {
     let mut scene = Scene::new();
     let obs = eval_script(&mut scene, Dialect::Pipe, r#"a = text3d("5 mm", 10, 2)"#).unwrap();
-    assert_eq!(obs.warnings.len(), 1, "{:?}", obs.warnings);
+    assert_eq!(own(&obs.warnings).len(), 1, "{:?}", own(&obs.warnings));
     assert!(
-        obs.warnings[0].contains("lowercase letters in \"5 mm\" are drawn as capitals"),
+        own(&obs.warnings)[0].contains("lowercase letters in \"5 mm\" are drawn as capitals"),
         "{:?}",
-        obs.warnings
+        own(&obs.warnings)
     );
 
     let mut scene = Scene::new();
     let obs = eval_script(&mut scene, Dialect::Pipe, r#"a = text3d("HELLO 5", 10, 2)"#).unwrap();
-    assert!(obs.warnings.is_empty(), "{:?}", obs.warnings);
+    assert!(own(&obs.warnings).is_empty(), "{:?}", own(&obs.warnings));
 }
 
 #[test]
