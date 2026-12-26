@@ -1418,7 +1418,8 @@ fn is_reserved_constant(name: &str) -> bool {
 fn is_bare_selector_kw(id: &str) -> bool {
     matches!(
         id,
-        "vertical"
+        "normals"
+            | "vertical"
             | "horizontal"
             | "top_rim"
             | "bottom_rim"
@@ -1612,7 +1613,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude2d" => &["z0", "z1", "d0", "d1", "y0", "y1", "x0", "x1", "plane", "holes", "rot", "rotate", "at", "center"],
         "bevel" => &["edges", "select", "w", "width", "r", "radius", "segs", "segments", "shape"],
         "shell" => &["t", "thickness", "wall", "open_top"],
-        "extrude" => &["faces", "dist", "d"],
+        "extrude" => &["faces", "dist", "d", "along"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "flat" => &[],
@@ -6891,6 +6892,40 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
+    /// `sheet` tags its two sides `front` and `back`, but as selectors those names mean the -y and
+    /// +y directions, so they can pick none of the faces so tagged (#920).
+    fn warn_direction_tags(&mut self, mesh: &PolyMesh, op_name: &str, pos: &[Val], kw: &KwArgs, line: usize) {
+        if !matches!(
+            op_name,
+            "extrude" | "inset" | "bevel" | "mat" | "material" | "color" | "imprint" | "grid_on" | "unwrap" | "uv"
+                | "vcolor" | "bake_color"
+        ) {
+            return;
+        }
+        for arg in pos.iter().chain(kw.0.iter().map(|(_, v)| v)) {
+            let Val::Str(s) = arg else { continue };
+            let faces = match s.strip_prefix("between:").or_else(|| s.strip_prefix("on:")) {
+                Some(faces) => faces,
+                // A bare `top` or `bottom` of `bevel` is a rim of edges, not a face selector.
+                None if op_name == "bevel" => continue,
+                None => s.as_str(),
+            };
+            for name in faces.split([',', '&']).map(str::trim) {
+                if !matches!(name, "top" | "bottom" | "front" | "back" | "left" | "right")
+                    || !mesh.faces.iter().any(|f| f.has_tag(name))
+                {
+                    continue;
+                }
+                let Ok(sel) = FaceSelector::parse_simple(name) else { continue };
+                if !sel.select(mesh).iter().any(|&fi| mesh.faces[fi].has_tag(name)) {
+                    self.scene.push_warning(format!(
+                        "line {line}: | {op_name}(): \"{name}\" picks the faces towards that direction, none of which is tagged \"{name}\"; use \"tag:{name}\" for the tagged faces"
+                    ));
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "carries input mesh, certificates, cached verdicts, op name, args, line and diagnostic operand span"
@@ -6909,6 +6944,7 @@ impl<'a> Parser<'a> {
     ) -> Result<CertifiedMesh, String> {
         // Non-boolean transform & metadata ops are not op-cached and can never emit boolean
         // tool nudges; bypass op-cache & TLS nudge-collector setup/teardown cleanly.
+        self.warn_direction_tags(&mesh, op_name, &pos, &kw, line);
         if matches!(op_name, "move" | "translate" | "align_z0") {
             return self
                 .apply_translate_op_certified(
@@ -7693,7 +7729,11 @@ impl<'a> Parser<'a> {
                 let dist = kw.get_any(&["dist", "d"]).or(pos.get(1))
                     .ok_or(format!("{ctx}: missing dist"))?
                     .as_num(&ctx)?;
-                sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id)
+                match kw.get("along").map(|v| v.as_str(&ctx)).transpose()? {
+                    None => sculta_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id),
+                    Some("normals") => sculta_core::ops::extrude_faces_along_normals(&mesh, &sel, dist, op_id),
+                    Some(other) => return Err(format!("{ctx}: unknown along='{other}' (valid: normals)")),
+                }
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
@@ -7760,7 +7800,8 @@ impl<'a> Parser<'a> {
                     op_id,
                 );
                 if let Some((conv_before, conc_before)) = before_sharp {
-                    if conc_before >= 4 {
+                    // Without faces from two operations there is no seam: a curved sheet's rim only rounds off (#922).
+                    if conc_before >= 4 && mesh.faces.iter().any(|f| f.op_id != mesh.faces[0].op_id) {
                         let (conv_after, _) =
                             sculta_core::ops::count_sharp_dihedral_edges(&out, 15.0);
                         if conv_after >= conv_before + 12

@@ -86,7 +86,7 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | Booleans & smooth SDF | `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (`at` accepts `(x,y,z)` or `[(x,y,z), ...]`); `smooth_add(b, r)` (`sadd`), `smooth_cut(b, r)` (`scut`), `smooth_intersect(b, r)` (`sintersect`) for C¹ smooth-filleted booleans |
 | 2D sketch & 2D booleans | `rect2d(w, h, at=, r=, segs=)`, `circle2d(r, at=, segs=)`, `ellipse2d(rx, ry, at=, segs=)`, `slot2d(length, width, at=, segs=)`, `regpoly2d(n, r, at=, rot=)`; pipeable/functional `fillet2d(r, segs=)`, `chamfer2d(d)`, `offset2d(d, join="miter"\|"round", segs=)`, `union2d(b)`, `cut2d(b)`, `intersect2d(b)` → `extrude2d(z0, z1)` |
 | Patterns and symmetry | `mirror(x\|y\|z)`, `array(n, step)` / `pattern_linear(n, step)`, `radial(n, r=, axis=z)` / `pattern_radial(n, r=, axis=z)` |
-| Topology modifiers & repair | `shell(t, open_top=true)`, `subsurf(levels=1, crease=false)`, `bevel(edges, w, segs=1, shape=0.5)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)`, `grid_on(faces, du=, dv=, w=0.05, d=0.1, origin=(0,0,0), offset=1.0)`, `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)` |
+| Topology modifiers & repair | `shell(t, open_top=true)`, `subsurf(levels=1, crease=false)`, `bevel(edges, w, segs=1, shape=0.5)`, `extrude(faces, d, along=normals)` (without `along`, all faces move along their average normal; with it, a rim or ring of sides grows outwards), `inset(faces, amt, depth=0)`, `grid_on(faces, du=, dv=, w=0.05, d=0.1, origin=(0,0,0), offset=1.0)`, `repair(weld_tol=0.0, fill_holes=true, fix_winding=true)` |
 | Transforms and placement | `move(x, y, z)`, `rot(rx, ry, rz)`, `scale(sx, sy, sz)`, `align(x\|y\|z, min\|center\|max, val)`, `on(base, gap=0)`, `align_z0(z)` |
 | Materials | `mat(name, color=(r, g, b[, a]), metallic=0.0, roughness=0.5, alpha=1.0, emissive=(r, g, b), emissive_strength=1.0, transmission=0.0, ior=1.5, double_sided=false, faces=)`, `color(r, g, b[, a], alpha=)` (display sRGB converted to linear RGB in glTF `.glb` export) |
 | Export pivots & smoothing | `pivot("origin"\|"center"\|"base")` and `smooth(50)` / `flat()` as bare statements set scene export defaults (parts are auto-smoothed at 35 degrees otherwise); `part \| pivot("base")` or `part \| pivot((x, y, z))` sets one part's glTF node origin |
@@ -134,7 +134,7 @@ Mesh origins and animation are not preserved.
 | Selector kind | Built-in selectors |
 | --- | --- |
 | Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim` (outer boundary rims only), `sharp`, `sharp:<deg>`, `seam`, `between(a, b)` (e.g. `between(top, sides)` to include hole rims), `on(face)`, `boundary`, `all` |
-| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all` |
+| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all`, `tag:<name>` (the faces tagged so; on a `sheet`, `front`/`back` alone mean the -y/+y directions, so use `tag:front`/`tag:back` for its two sides) |
 
 ## Progressive `spec_topic` domains
 
