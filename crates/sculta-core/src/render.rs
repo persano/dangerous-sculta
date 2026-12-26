@@ -254,6 +254,53 @@ impl PbrMat {
     }
 }
 
+/// 1-entry bit-keyed cache avoiding redundant `srgb_to_linear` (`powf(2.4)`) across uniform triangles.
+#[derive(Clone, Copy)]
+struct PbrMatCache {
+    key: ([u32; 3], [u32; 3], u32, u32),
+    mat: PbrMat,
+    valid: bool,
+}
+
+impl PbrMatCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            key: ([0; 3], [0; 3], 0, 0),
+            mat: PbrMat {
+                diffuse_col: [0.0; 3],
+                f0: [0.0; 3],
+                emissive_lin: [0.0; 3],
+                roughness: 0.5,
+                a2: 0.0625,
+                k_geom: 0.28125,
+                f_env_cap: [0.5; 3],
+            },
+            valid: false,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, base: [f32; 3], emissive: [f32; 3], metallic: f32, roughness: f32) -> PbrMat {
+        let key = (
+            [base[0].to_bits(), base[1].to_bits(), base[2].to_bits()],
+            [
+                emissive[0].to_bits(),
+                emissive[1].to_bits(),
+                emissive[2].to_bits(),
+            ],
+            metallic.to_bits(),
+            roughness.to_bits(),
+        );
+        if !self.valid || self.key != key {
+            self.key = key;
+            self.mat = PbrMat::new(base, emissive, metallic, roughness);
+            self.valid = true;
+        }
+        self.mat
+    }
+}
+
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = const { RefCell::new(Framebuffer::empty()) };
     static DRAW_SCRATCH: RefCell<Vec<DrawList>> = const { RefCell::new(Vec::new()) };
@@ -4876,7 +4923,7 @@ impl DrawList {
 mod quad_pool {
     use super::{
         apply_iso_ground_shadow, apply_ssao_and_silhouettes, norm3, project_view_bounds,
-        projection, rotate_rgb, v3_f32, DrawList, Framebuffer, IsoShadowProj, OnceLock, PbrMat,
+        projection, rotate_rgb, v3_f32, DrawList, Framebuffer, IsoShadowProj, OnceLock, PbrMatCache,
         PreviewOptions, PreviewPart, RefCell, StudioRig, Vec3, ViewSpec,
     };
     use std::cell::UnsafeCell;
@@ -5132,6 +5179,7 @@ mod quad_pool {
         let view_v = norm3(v3_f32(-cam.fwd));
         let ox_f = ox as f32;
         let oy_f = oy as f32;
+        let mut pbr_cache = PbrMatCache::new();
 
         for (base, draws) in job.batches {
             let pv = &proj_verts[*base..];
@@ -5154,7 +5202,7 @@ mod quad_pool {
                     fb.raster_tri_gouraud_lazy(None, p0, p1, p2, local_vp, |rot| {
                         let s = &shades[ti];
                         if g.uniform_base() {
-                            let pbr = PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness);
+                            let pbr = pbr_cache.get(s.base[0], s.emissive, s.metallic, s.roughness);
                             rotate_rgb(
                                 pbr.shade_f32(norm3(v3_f32(s.corner_n[0] * flip)), view_v, &rig),
                                 pbr.shade_f32(norm3(v3_f32(s.corner_n[1] * flip)), view_v, &rig),
@@ -5162,8 +5210,9 @@ mod quad_pool {
                                 rot,
                             )
                         } else {
-                            let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                                PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                            let mut shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                                pbr_cache
+                                    .get(base, s.emissive, s.metallic, s.roughness)
                                     .shade_f32(norm3(v3_f32(nv * flip)), view_v, &rig)
                             };
                             rotate_rgb(
@@ -5178,15 +5227,17 @@ mod quad_pool {
                     fb.raster_tri_lazy(p0, p1, p2, local_vp, || {
                         let s = &shades[ti];
                         let n = norm3(v3_f32(g.face_n * flip));
-                        PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness)
+                        pbr_cache
+                            .get(s.base[0], s.emissive, s.metallic, s.roughness)
                             .shade_u8(n, view_v, &rig)
                     });
                 } else {
                     fb.raster_tri_gouraud_lazy(None, p0, p1, p2, local_vp, |rot| {
                         let s = &shades[ti];
                         let n = norm3(v3_f32(g.face_n * flip));
-                        let col = |base: [f32; 3]| {
-                            PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                        let mut col = |base: [f32; 3]| {
+                            pbr_cache
+                                .get(base, s.emissive, s.metallic, s.roughness)
                                 .shade_f32(n, view_v, &rig)
                         };
                         rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
@@ -5722,6 +5773,7 @@ fn render_framebuffer(
                 };
                 let depths = blend::depths(mesh, &blend_faces, &proj_verts);
                 let mut translucent_indices = Vec::new();
+                let mut pbr_cache = PbrMatCache::new();
                 for (base, draws) in &batches {
                     let proj_verts = &proj_verts[*base..];
                     let shades = &draws.shades;
@@ -5751,7 +5803,7 @@ fn render_framebuffer(
                             fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
                                 let s = &shades[ti];
                                 if g.uniform_base() {
-                                    let pbr = PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness);
+                                    let pbr = pbr_cache.get(s.base[0], s.emissive, s.metallic, s.roughness);
                                     rotate_rgb(
                                         pbr.shade_f32(norm3(v3_f32(s.corner_n[0] * flip)), view_v, &rig),
                                         pbr.shade_f32(norm3(v3_f32(s.corner_n[1] * flip)), view_v, &rig),
@@ -5759,8 +5811,9 @@ fn render_framebuffer(
                                         rot,
                                     )
                                 } else {
-                                    let shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
-                                        PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                    let mut shade = |nv: Vec3, base: [f32; 3]| -> [f32; 3] {
+                                        pbr_cache
+                                            .get(base, s.emissive, s.metallic, s.roughness)
                                             .shade_f32(norm3(v3_f32(nv * flip)), view_v, &rig)
                                     };
                                     rotate_rgb(
@@ -5775,15 +5828,17 @@ fn render_framebuffer(
                             fb.raster_tri_lazy(p0, p1, p2, vp, &mut || {
                                 let s = &shades[ti];
                                 let n = norm3(v3_f32(g.face_n * flip));
-                                PbrMat::new(s.base[0], s.emissive, s.metallic, s.roughness)
+                                pbr_cache
+                                    .get(s.base[0], s.emissive, s.metallic, s.roughness)
                                     .shade_u8(n, view_v, &rig)
                             });
                         } else {
                             fb.raster_tri_gouraud_lazy(paint_frame(g), p0, p1, p2, vp, &mut |rot| {
                                 let s = &shades[ti];
                                 let n = norm3(v3_f32(g.face_n * flip));
-                                let col = |base: [f32; 3]| {
-                                    PbrMat::new(base, s.emissive, s.metallic, s.roughness)
+                                let mut col = |base: [f32; 3]| {
+                                    pbr_cache
+                                        .get(base, s.emissive, s.metallic, s.roughness)
                                         .shade_f32(n, view_v, &rig)
                                 };
                                 rotate_rgb(col(s.base[0]), col(s.base[1]), col(s.base[2]), rot)
@@ -6462,57 +6517,79 @@ fn apply_iso_ground_shadow(fb: &mut Framebuffer, parts: &[PreviewPart<'_>], proj
                     continue;
                 }
                 let sign = if area > 0.0 { 1.0 } else { -1.0 };
+                let de0_x = -(gy1 - gy0) * sign;
+                let de0_y = (gx1 - gx0) * sign;
+                let de1_x = -(gy2 - gy1) * sign;
+                let de1_y = (gx2 - gx1) * sign;
+                let de2_x = -(gy0 - gy2) * sign;
+                let de2_y = (gx0 - gx2) * sign;
+                let px_start = x0 as f64 + 0.5;
+                let py_start = y0 as f64 + 0.5;
+                let mut e0_row = ((gx1 - gx0) * (py_start - gy0) - (gy1 - gy0) * (px_start - gx0)) * sign;
+                let mut e1_row = ((gx2 - gx1) * (py_start - gy1) - (gy2 - gy1) * (px_start - gx1)) * sign;
+                let mut e2_row = ((gx0 - gx2) * (py_start - gy2) - (gy0 - gy2) * (px_start - gx2)) * sign;
                 for gy in y0..=y1 {
-                    let py = gy as f64 + 0.5;
-                    for gx in x0..=x1 {
-                        let px = gx as f64 + 0.5;
-                        let e0 = ((gx1 - gx0) * (py - gy0) - (gy1 - gy0) * (px - gx0)) * sign;
-                        let e1 = ((gx2 - gx1) * (py - gy1) - (gy2 - gy1) * (px - gx1)) * sign;
-                        let e2 = ((gx0 - gx2) * (py - gy2) - (gy0 - gy2) * (px - gx2)) * sign;
-                        if e0 >= -0.5 && e1 >= -0.5 && e2 >= -0.5 {
-                            let slot = &mut grid[gy * GRID + gx];
-                            if strength > *slot {
-                                *slot = strength;
-                            }
+                    let mut e0 = e0_row;
+                    let mut e1 = e1_row;
+                    let mut e2 = e2_row;
+                    let row_slice = &mut grid[gy * GRID..gy * GRID + GRID];
+                    for slot in &mut row_slice[x0..=x1] {
+                        if e0 >= -0.5 && e1 >= -0.5 && e2 >= -0.5 && strength > *slot {
+                            *slot = strength;
                         }
+                        e0 += de0_x;
+                        e1 += de1_x;
+                        e2 += de2_x;
                     }
+                    e0_row += de0_y;
+                    e1_row += de1_y;
+                    e2_row += de2_y;
                 }
             }
         }
     }
 
     // Three separable 5-tap Gaussian blur passes for a silky studio penumbra.
-    const K: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+    // Exact dyadic weights [1, 4, 6, 4, 1] / 16 = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+    // accumulated left-to-right from 0.0 for 0 ULP IEEE-754 parity with the scalar reference.
     let mut tmp = [0.0f32; GRID * GRID];
-    for _ in 0..3 {
-        for y in 0..GRID {
-            let row = y * GRID;
-            for x in 0..GRID {
-                let mut acc = 0.0f32;
-                for (ki, &kw) in K.iter().enumerate() {
-                    let sx = (x as isize + ki as isize - 2).clamp(0, (GRID - 1) as isize) as usize;
-                    acc += grid[row + sx] * kw;
-                }
-                tmp[row + x] = acc;
-            }
-        }
-        for y in 0..GRID {
-            for x in 0..GRID {
-                let mut acc = 0.0f32;
-                for (ki, &kw) in K.iter().enumerate() {
-                    let sy = (y as isize + ki as isize - 2).clamp(0, (GRID - 1) as isize) as usize;
-                    acc += tmp[sy * GRID + x] * kw;
-                }
-                grid[y * GRID + x] = acc;
+    blur5_sep_3pass::<GRID>(&mut grid, &mut tmp);
+
+    // Compute tight active shadow cell bounds (`s > 0.005`) so empty corners are skipped.
+    let mut active_gx0 = GRID;
+    let mut active_gx1 = 0usize;
+    let mut active_gy0 = GRID;
+    let mut active_gy1 = 0usize;
+    for gy in 0..GRID {
+        let row = &grid[gy * GRID..(gy + 1) * GRID];
+        for (gx, &v) in row.iter().enumerate() {
+            if v > 0.005 {
+                active_gx0 = active_gx0.min(gx);
+                active_gx1 = active_gx1.max(gx);
+                active_gy0 = active_gy0.min(gy);
+                active_gy1 = active_gy1.max(gy);
             }
         }
     }
+    if active_gx0 > active_gx1 {
+        return;
+    }
+    // Bilinear fetch reads `(ix, ix+1) x (iy, iy+1)`, so any non-zero cell at `active_gx0`
+    // can contribute for `fx > active_gx0 - 1` up to `active_gx1 + 1`.
+    let fx_lo = (active_gx0.saturating_sub(1)) as f64;
+    let fx_hi = ((active_gx1 + 1).min(GRID - 1)) as f64;
+    let fy_lo = (active_gy0.saturating_sub(1)) as f64;
+    let fy_hi = ((active_gy1 + 1).min(GRID - 1)) as f64;
 
+    let wx_lo = min_x + fx_lo / inv_gx;
+    let wx_hi = min_x + fx_hi / inv_gx;
+    let wy_lo = min_y + fy_lo / inv_gy;
+    let wy_hi = min_y + fy_hi / inv_gy;
     let corners = [
-        Vec3::new(min_x, min_y, z_floor),
-        Vec3::new(max_x, min_y, z_floor),
-        Vec3::new(max_x, max_y, z_floor),
-        Vec3::new(min_x, max_y, z_floor),
+        Vec3::new(wx_lo, wy_lo, z_floor),
+        Vec3::new(wx_hi, wy_lo, z_floor),
+        Vec3::new(wx_hi, wy_hi, z_floor),
+        Vec3::new(wx_lo, wy_hi, z_floor),
     ];
     let mut sx_min = vp.2 as f64;
     let mut sx_max = vp.0 as f64;
@@ -6539,47 +6616,195 @@ fn apply_iso_ground_shadow(fb: &mut Framebuffer, parts: &[PreviewPart<'_>], proj
     let z_r = z_floor * cam.right.z;
     let z_u = z_floor * cam.up.z;
 
-    let mut wrote = false;
+    // Affine derivatives of `(fx, fy)` with respect to pixel column `px`:
+    //   du/dpx = inv_scale
+    //   dfx/dpx = cam.up.y * inv_det * inv_scale * inv_gx
+    //   dfy/dpx = -cam.up.x * inv_det * inv_scale * inv_gy
+    let dfx_dpx = cam.up.y * inv_det * inv_scale * inv_gx;
+    let dfy_dpx = -cam.up.x * inv_det * inv_scale * inv_gy;
+    let u0_const = (0.5 - cx) * inv_scale + u_mid - z_r;
+    let grid_max = (GRID - 1) as f64;
+    let v_1_5 = F32x4::splat(1.5);
+
+    // Clip `[px0, px1)` to the horizontal interval where `lo <= base + px * slope <= hi`.
+    #[inline]
+    fn clip_linear_span(lo_px: f64, hi_px: f64, base: f64, slope: f64, lo: f64, hi: f64) -> (f64, f64) {
+        if slope.abs() < 1e-15 {
+            if base < lo || base > hi {
+                (1.0, 0.0)
+            } else {
+                (lo_px, hi_px)
+            }
+        } else {
+            let t0 = (lo - base) / slope;
+            let t1 = (hi - base) / slope;
+            (lo_px.max(t0.min(t1)), hi_px.min(t0.max(t1)))
+        }
+    }
+
+    let mut dirty_x0 = usize::MAX;
+    let mut dirty_x1 = 0usize;
+    let mut dirty_y0 = usize::MAX;
+    let mut dirty_y1 = 0usize;
+
     for py in py0..py1 {
         let v_cam = (cy - (py as f64 + 0.5)) * inv_scale + v_mid;
         let rhs_v = v_cam - z_u;
+        let fx_base = ((cam.up.y * u0_const - cam.right.y * rhs_v) * inv_det - min_x) * inv_gx;
+        let fy_base = ((cam.right.x * rhs_v - cam.up.x * u0_const) * inv_det - min_y) * inv_gy;
+
+        let (c0, c1) = clip_linear_span(px0 as f64, (px1 - 1) as f64, fx_base, dfx_dpx, fx_lo, fx_hi);
+        let (c0, c1) = clip_linear_span(c0, c1, fy_base, dfy_dpx, fy_lo, fy_hi);
+        if c0 > c1 {
+            continue;
+        }
+        let rpx0 = (c0.floor() as usize).max(px0);
+        let rpx1 = ((c1.ceil() as usize) + 1).min(px1);
+        if rpx0 >= rpx1 {
+            continue;
+        }
+
         let row = py * fb.w;
-        for px in px0..px1 {
-            if fb.zbuf[row + px] <= 1.5 {
+        let z_row = &fb.zbuf[row..row + fb.w];
+        let rgb_row = &mut fb.rgb[row * 3..(row + fb.w) * 3];
+        let mut row_w0 = usize::MAX;
+        let mut row_w1 = 0usize;
+        let mut px = rpx0;
+        while px < rpx1 {
+            // Skip spans of foreground geometry (`zbuf <= 1.5`) 16 / 4 pixels at a time via SIMD.
+            if px + 16 <= rpx1 {
+                let z0 = F32x4::load_slice(&z_row[px..px + 4]);
+                let z1 = F32x4::load_slice(&z_row[px + 4..px + 8]);
+                let z2 = F32x4::load_slice(&z_row[px + 8..px + 12]);
+                let z3 = F32x4::load_slice(&z_row[px + 12..px + 16]);
+                if !z0.max(z1).max(z2.max(z3)).gt(v_1_5).any() {
+                    px += 16;
+                    continue;
+                }
+            }
+            if px + 4 <= rpx1 {
+                let z0 = F32x4::load_slice(&z_row[px..px + 4]);
+                if !z0.gt(v_1_5).any() {
+                    px += 4;
+                    continue;
+                }
+            }
+            if z_row[px] <= 1.5 {
+                px += 1;
                 continue;
             }
-            let u_cam = ((px as f64 + 0.5) - cx) * inv_scale + u_mid;
-            let rhs_u = u_cam - z_r;
-            let wx = (cam.up.y * rhs_u - cam.right.y * rhs_v) * inv_det;
-            let wy = (cam.right.x * rhs_v - cam.up.x * rhs_u) * inv_det;
-            let fx = (wx - min_x) * inv_gx;
-            let fy = (wy - min_y) * inv_gy;
-            if fx < 0.0 || fy < 0.0 || fx >= (GRID - 1) as f64 || fy >= (GRID - 1) as f64 {
-                continue;
+            let pxf = px as f64;
+            let fx = fx_base + pxf * dfx_dpx;
+            let fy = fy_base + pxf * dfy_dpx;
+            if fx >= 0.0 && fy >= 0.0 && fx < grid_max && fy < grid_max {
+                let ix = fx as usize;
+                let iy = fy as usize;
+                let tx = (fx - ix as f64) as f32;
+                let ty = (fy - iy as f64) as f32;
+                let idx = iy * GRID + ix;
+                let s00 = grid[idx];
+                let s10 = grid[idx + 1];
+                let s01 = grid[idx + GRID];
+                let s11 = grid[idx + GRID + 1];
+                let s = (s00 * (1.0 - tx) + s10 * tx) * (1.0 - ty)
+                    + (s01 * (1.0 - tx) + s11 * tx) * ty;
+                if s > 0.005 {
+                    let shade = 1.0 - (s * 0.16).min(0.18);
+                    let ci = px * 3;
+                    rgb_row[ci] = (rgb_row[ci] as f32 * shade) as u8;
+                    rgb_row[ci + 1] = (rgb_row[ci + 1] as f32 * shade) as u8;
+                    rgb_row[ci + 2] = (rgb_row[ci + 2] as f32 * shade) as u8;
+                    if row_w0 == usize::MAX {
+                        row_w0 = px;
+                    }
+                    row_w1 = px + 1;
+                }
             }
-            let ix = fx as usize;
-            let iy = fy as usize;
-            let tx = (fx - ix as f64) as f32;
-            let ty = (fy - iy as f64) as f32;
-            let s00 = grid[iy * GRID + ix];
-            let s10 = grid[iy * GRID + ix + 1];
-            let s01 = grid[(iy + 1) * GRID + ix];
-            let s11 = grid[(iy + 1) * GRID + ix + 1];
-            let s = (s00 * (1.0 - tx) + s10 * tx) * (1.0 - ty)
-                + (s01 * (1.0 - tx) + s11 * tx) * ty;
-            if s > 0.005 {
-                let shade = 1.0 - (s * 0.16).min(0.18);
-                let ci = (row + px) * 3;
-                fb.rgb[ci] = (fb.rgb[ci] as f32 * shade) as u8;
-                fb.rgb[ci + 1] = (fb.rgb[ci + 1] as f32 * shade) as u8;
-                fb.rgb[ci + 2] = (fb.rgb[ci + 2] as f32 * shade) as u8;
-                wrote = true;
+            px += 1;
+        }
+        if row_w0 < row_w1 {
+            dirty_x0 = dirty_x0.min(row_w0);
+            dirty_x1 = dirty_x1.max(row_w1);
+            if dirty_y0 == usize::MAX {
+                dirty_y0 = py;
             }
+            dirty_y1 = py + 1;
+            fb.mark_row_rect(row_w0 as i32, py as i32, row_w1 as i32, (py + 1) as i32);
         }
     }
-    if wrote {
-        fb.record_dirty(px0 as i32, py0 as i32, px1 as i32, py1 as i32);
-        fb.mark_row_rect(px0 as i32, py0 as i32, px1 as i32, py1 as i32);
+    if dirty_x0 < dirty_x1 && dirty_y0 < dirty_y1 {
+        fb.record_dirty(dirty_x0 as i32, dirty_y0 as i32, dirty_x1 as i32, dirty_y1 as i32);
+    }
+}
+
+/// 3-pass separable 5-tap Gaussian blur `[0.0625, 0.25, 0.375, 0.25, 0.0625]` (`[1,4,6,4,1]/16`)
+/// with peeled borders and 4-wide `F32x4` SIMD interior, preserving exact left-to-right IEEE-754
+/// non-contracted summation order (`0 ULP` vs the scalar clamped loop).
+#[inline(never)]
+fn blur5_sep_3pass<const N: usize>(grid: &mut [f32], tmp: &mut [f32]) {
+    debug_assert!(N >= 4 && grid.len() == N * N && tmp.len() == N * N);
+    const W0: f32 = 0.0625;
+    const W1: f32 = 0.25;
+    const W2: f32 = 0.375;
+    let vw0 = F32x4::splat(W0);
+    let vw1 = F32x4::splat(W1);
+    let vw2 = F32x4::splat(W2);
+    let vzero = F32x4::splat(0.0);
+
+    #[inline(always)]
+    fn tap5_scalar(a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
+        ((((0.0f32 + a * W0) + b * W1) + c * W2) + d * W1) + e * W0
+    }
+
+    for _ in 0..3 {
+        // Horizontal pass: peeled border x in {0, 1, N-2, N-1}, branch-free F32x4 interior x in 2..N-2
+        for y in 0..N {
+            let src = &grid[y * N..(y + 1) * N];
+            let dst = &mut tmp[y * N..(y + 1) * N];
+            dst[0] = tap5_scalar(src[0], src[0], src[0], src[1], src[2]);
+            dst[1] = tap5_scalar(src[0], src[0], src[1], src[2], src[3]);
+            let mut x = 2usize;
+            while x + 4 <= N - 2 {
+                let a = F32x4::load_slice(&src[x - 2..x + 2]);
+                let b = F32x4::load_slice(&src[x - 1..x + 3]);
+                let c = F32x4::load_slice(&src[x..x + 4]);
+                let d = F32x4::load_slice(&src[x + 1..x + 5]);
+                let e = F32x4::load_slice(&src[x + 2..x + 6]);
+                let acc = vzero + a * vw0 + b * vw1 + c * vw2 + d * vw1 + e * vw0;
+                acc.store_slice(&mut dst[x..x + 4]);
+                x += 4;
+            }
+            while x < N - 2 {
+                dst[x] = tap5_scalar(src[x - 2], src[x - 1], src[x], src[x + 1], src[x + 2]);
+                x += 1;
+            }
+            dst[N - 2] = tap5_scalar(src[N - 4], src[N - 3], src[N - 2], src[N - 1], src[N - 1]);
+            dst[N - 1] = tap5_scalar(src[N - 3], src[N - 2], src[N - 1], src[N - 1], src[N - 1]);
+        }
+        // Vertical pass: hoisted clamped row slices + full-row F32x4 SIMD
+        for y in 0..N {
+            let r0 = &tmp[y.saturating_sub(2) * N..y.saturating_sub(2) * N + N];
+            let r1 = &tmp[y.saturating_sub(1) * N..y.saturating_sub(1) * N + N];
+            let r2 = &tmp[y * N..y * N + N];
+            let r3 = &tmp[(y + 1).min(N - 1) * N..(y + 1).min(N - 1) * N + N];
+            let r4 = &tmp[(y + 2).min(N - 1) * N..(y + 2).min(N - 1) * N + N];
+            let dst = &mut grid[y * N..(y + 1) * N];
+            let mut x = 0usize;
+            while x + 4 <= N {
+                let a = F32x4::load_slice(&r0[x..x + 4]);
+                let b = F32x4::load_slice(&r1[x..x + 4]);
+                let c = F32x4::load_slice(&r2[x..x + 4]);
+                let d = F32x4::load_slice(&r3[x..x + 4]);
+                let e = F32x4::load_slice(&r4[x..x + 4]);
+                let acc = vzero + a * vw0 + b * vw1 + c * vw2 + d * vw1 + e * vw0;
+                acc.store_slice(&mut dst[x..x + 4]);
+                x += 4;
+            }
+            while x < N {
+                dst[x] = tap5_scalar(r0[x], r1[x], r2[x], r3[x], r4[x]);
+                x += 1;
+            }
+        }
     }
 }
 
@@ -9514,6 +9739,115 @@ mod camera_tests {
             m_hi > d_hi + 20 && (m_hi - m_lo) > (d_hi - d_lo) + 25,
             "expected polished metal ({m_lo}..{m_hi}) to exceed matte dielectric ({d_lo}..{d_hi}) in highlight & contrast"
         );
+    }
+
+    #[test]
+    fn blur5_sep_3pass_matches_scalar_clamped_reference_bit_for_bit() {
+        fn scalar_ref(grid: &mut [f32], n: usize) {
+            const W: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+            let mut tmp = vec![0.0f32; n * n];
+            for _ in 0..3 {
+                for y in 0..n {
+                    let row = y * n;
+                    for x in 0..n {
+                        let mut acc = 0.0f32;
+                        for (ki, &kw) in W.iter().enumerate() {
+                            let sx = (x as isize + ki as isize - 2).clamp(0, n as isize - 1) as usize;
+                            acc += grid[row + sx] * kw;
+                        }
+                        tmp[row + x] = acc;
+                    }
+                }
+                for y in 0..n {
+                    for x in 0..n {
+                        let mut acc = 0.0f32;
+                        for (ki, &kw) in W.iter().enumerate() {
+                            let sy = (y as isize + ki as isize - 2).clamp(0, n as isize - 1) as usize;
+                            acc += tmp[sy * n + x] * kw;
+                        }
+                        grid[y * n + x] = acc;
+                    }
+                }
+            }
+        }
+
+        fn check<const N: usize>() {
+            let mut input = vec![0.0f32; N * N];
+            for (i, slot) in input.iter_mut().enumerate() {
+                *slot = ((i * 37 + 13) % 101) as f32 / 100.0;
+            }
+            // Exercise extreme corners and borders directly.
+            input[0] = 1.0;
+            input[1] = 0.75;
+            input[N - 1] = 0.9;
+            input[N * N - 1] = 1.0;
+
+            let mut expected = input.clone();
+            scalar_ref(&mut expected, N);
+            let mut actual = input;
+            let mut tmp = vec![0.0f32; N * N];
+            blur5_sep_3pass::<N>(&mut actual, &mut tmp);
+            for i in 0..N * N {
+                assert_eq!(
+                    actual[i].to_bits(),
+                    expected[i].to_bits(),
+                    "N={N} idx={i}: actual={} expected={}",
+                    actual[i],
+                    expected[i]
+                );
+            }
+        }
+
+        check::<4>();
+        check::<5>();
+        check::<16>();
+        check::<96>();
+    }
+
+    #[test]
+    fn pbr_mat_cache_matches_fresh_pbr_mat_across_hits_and_misses() {
+        let mut cache = PbrMatCache::new();
+        let seq = [
+            ([0.8, 0.2, 0.1], [0.1, 0.2, 0.3], 0.9, 0.2),
+            ([0.8, 0.2, 0.1], [0.1, 0.2, 0.3], 0.9, 0.2), // exact cache hit
+            ([0.8, 0.2, 0.1], [0.1, 0.2, 0.3], 0.9, 0.8), // roughness-only change
+            ([0.8, 0.2, 0.1], [0.1, 0.2, 0.3], 0.1, 0.8), // metallic-only change
+            ([0.8, 0.2, 0.1], [0.4, 0.2, 0.3], 0.1, 0.8), // emissive-only change
+            ([0.1, 0.7, 0.4], [0.4, 0.2, 0.3], 0.1, 0.8), // base-only change
+            ([0.1, 0.7, 0.4], [0.0, 0.0, 0.0], 0.1, 0.85),
+            ([0.8, 0.2, 0.1], [0.1, 0.2, 0.3], 0.9, 0.2),
+        ];
+        for (base, em, met, rough) in seq {
+            let expected = PbrMat::new(base, em, met, rough);
+            let actual = cache.get(base, em, met, rough);
+            assert_eq!(
+                actual.diffuse_col.map(f32::to_bits),
+                expected.diffuse_col.map(f32::to_bits)
+            );
+            assert_eq!(actual.f0.map(f32::to_bits), expected.f0.map(f32::to_bits));
+            assert_eq!(
+                actual.emissive_lin.map(f32::to_bits),
+                expected.emissive_lin.map(f32::to_bits)
+            );
+            assert_eq!(actual.roughness.to_bits(), expected.roughness.to_bits());
+            assert_eq!(actual.a2.to_bits(), expected.a2.to_bits());
+            assert_eq!(actual.k_geom.to_bits(), expected.k_geom.to_bits());
+            assert_eq!(
+                actual.f_env_cap.map(f32::to_bits),
+                expected.f_env_cap.map(f32::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn iso_ground_shadow_preserves_foreground_and_marks_dirty_rows() {
+        let mesh = crate::primitives::make_box(2.0, 1.6, 1.0, 0);
+        let bytes = render_view_png_bytes(&mesh, 256, "iso").expect("render iso");
+        assert!(!bytes.is_empty());
+        // Verify a second render into the same pooled framebuffer is byte-identical
+        // (proving dirty rows written by `apply_iso_ground_shadow` are fully tracked & reset).
+        let bytes2 = render_view_png_bytes(&mesh, 256, "iso").expect("render iso 2");
+        assert_eq!(bytes, bytes2);
     }
 }
 

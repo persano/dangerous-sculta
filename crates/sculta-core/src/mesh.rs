@@ -5159,7 +5159,7 @@ const WELD_SCAN_WINDOW: usize = 2048;
 
 struct WeldIndex {
     h: f64,
-    heads: HashMap<(i64, i64), usize>,
+    heads: crate::fasthash::FastMap<(i64, i64), usize>,
     prev: Vec<usize>,
     last_x: f64,
 }
@@ -5181,7 +5181,7 @@ impl WeldIndex {
         }
         let mut index = Self {
             h,
-            heads: HashMap::with_capacity(reps.len()),
+            heads: crate::fasthash::map_with_capacity(reps.len()),
             prev: Vec::with_capacity(reps.len()),
             last_x: reps.last().map_or(f64::NEG_INFINITY, |p| p.x),
         };
@@ -5191,10 +5191,12 @@ impl WeldIndex {
         Some(index)
     }
 
+    #[inline]
     fn key(&self, p: Vec3) -> (i64, i64) {
         ((p.y / self.h).floor() as i64, (p.z / self.h).floor() as i64)
     }
 
+    #[inline]
     fn insert(&mut self, p: Vec3, i: usize) {
         debug_assert_eq!(self.prev.len(), i);
         let previous = self.heads.insert(self.key(p), i).unwrap_or(usize::MAX);
@@ -5202,14 +5204,35 @@ impl WeldIndex {
         self.last_x = p.x;
     }
 
+    /// Quarter-grid neighbor range: with cell width `h = 4 * tol` and `|coord / h| <= 2^40`,
+    /// IEEE-754 division error is at most `2^-13 ≈ 1.22e-4` cells and `|p - q| <= tol` spans at
+    /// most `0.25` cells. Thresholds `0.26` / `0.74` keep >80x safety margin over worst-case
+    /// rounding while strictly separating the two halves (`0.26 < 0.74`), bounding each axis to
+    /// at most 2 cells (<= 4 lookups in 2D vs 9, avg ~2.31).
+    #[inline]
+    fn axis_cell_range(q: f64) -> (i64, i64, i64) {
+        let fl = q.floor();
+        let c = fl as i64;
+        let frac = q - fl;
+        let (lo, hi) = if frac <= 0.26 {
+            (-1, 0)
+        } else if frac >= 0.74 {
+            (0, 1)
+        } else {
+            (0, 0)
+        };
+        (c, lo, hi)
+    }
+
     fn find(&self, p: Vec3, reps: &[Vec3], tol: f64, tol_sq: f64) -> Option<usize> {
         if p.x - self.last_x > tol {
             return None;
         }
-        let (y, z) = self.key(p);
+        let (y, dy_lo, dy_hi) = Self::axis_cell_range(p.y / self.h);
+        let (z, dz_lo, dz_hi) = Self::axis_cell_range(p.z / self.h);
         let mut found: Option<usize> = None;
-        for dy in -1..=1 {
-            for dz in -1..=1 {
+        for dy in dy_lo..=dy_hi {
+            for dz in dz_lo..=dz_hi {
                 let mut k = self
                     .heads
                     .get(&(y + dy, z + dz))
@@ -5386,9 +5409,75 @@ pub(crate) fn weld_remap(verts: &[Vec3], tol: f64) -> WeldRemap {
                         }
                     }
                     let mut start = 0usize;
+                    let mut y_scratch: Vec<WeldOrder> = Vec::new();
                     for end_u32 in counts {
                         let end = end_u32 as usize;
-                        sort_bucket(&mut sorted[start..end], verts);
+                        let bucket = &mut sorted[start..end];
+                        if use_x && bucket.len() >= 256 {
+                            let x0 = bucket[0].x;
+                            let mut all_same_x = true;
+                            let mut min_y = f64::INFINITY;
+                            let mut max_y = f64::NEG_INFINITY;
+                            for e in bucket.iter() {
+                                if e.x != x0 {
+                                    all_same_x = false;
+                                    break;
+                                }
+                                let vy = verts[e.idx as usize].y;
+                                if vy < min_y {
+                                    min_y = vy;
+                                }
+                                if vy > max_y {
+                                    max_y = vy;
+                                }
+                            }
+                            let span_y = max_y - min_y;
+                            if all_same_x && span_y > 0.0 && span_y.is_finite() {
+                                const YB: usize = 512;
+                                let y_scale = (YB - 1) as f64 / span_y;
+                                if y_scale.is_finite() && y_scale > 0.0 {
+                                    let mut y_counts = [0u32; YB];
+                                    for e in bucket.iter() {
+                                        let b = (((verts[e.idx as usize].y - min_y) * y_scale)
+                                            as usize)
+                                            .min(YB - 1);
+                                        y_counts[b] += 1;
+                                    }
+                                    let mut y_sum = 0u32;
+                                    for c in &mut y_counts {
+                                        let n = *c;
+                                        *c = y_sum;
+                                        y_sum += n;
+                                    }
+                                    y_scratch.resize(
+                                        bucket.len(),
+                                        WeldOrder {
+                                            x: 0,
+                                            y_hi: 0,
+                                            idx: 0,
+                                        },
+                                    );
+                                    for &e in bucket.iter() {
+                                        let b = (((verts[e.idx as usize].y - min_y) * y_scale)
+                                            as usize)
+                                            .min(YB - 1);
+                                        let dst = y_counts[b] as usize;
+                                        y_counts[b] = (dst + 1) as u32;
+                                        y_scratch[dst] = e;
+                                    }
+                                    bucket.copy_from_slice(&y_scratch[..bucket.len()]);
+                                    let mut ys = 0usize;
+                                    for ye_u32 in y_counts {
+                                        let ye = ye_u32 as usize;
+                                        sort_bucket(&mut bucket[ys..ye], verts);
+                                        ys = ye;
+                                    }
+                                    start = end;
+                                    continue;
+                                }
+                            }
+                        }
+                        sort_bucket(bucket, verts);
                         start = end;
                     }
                     sorted
