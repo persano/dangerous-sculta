@@ -658,3 +658,63 @@ fn empty_input_preserves_early_return() {
     assert_eq!(mesh.faces.len(), 1);
     assert_eq!(mesh.faces[0].verts.as_slice(), &[0, 1, 2]);
 }
+
+#[test]
+fn quarter_grid_axis_cell_range_is_tight_and_sound() {
+    // At cell size `h = 4*tol`, any point within `<= tol` (quarter cell) can only land in
+    // `cell - 1` when `frac <= 0.26` or `cell + 1` when `frac >= 0.74`.
+    let cases: [(f64, (i64, i64)); 12] = [
+        (0.0, (-1, 0)),
+        (0.25, (-1, 0)),
+        (0.26, (-1, 0)),
+        (0.27, (0, 0)),
+        (0.50, (0, 0)),
+        (0.73, (0, 0)),
+        (0.74, (0, 1)),
+        (0.75, (0, 1)),
+        (0.999_999, (0, 1)),
+        (-0.75, (-1, 0)),
+        (-0.50, (0, 0)),
+        (-0.25, (0, 1)),
+    ];
+    for (q, expected_delta) in cases {
+        let (base, dlo, dhi) = WeldIndex::axis_cell_range(q);
+        assert_eq!(base, q.floor() as i64, "q={q}");
+        assert_eq!((dlo, dhi), expected_delta, "q={q}");
+        assert!(dhi - dlo <= 1, "range must probe at most 2 cells per axis for q={q}");
+        let (lo, hi) = (base + dlo, base + dhi);
+        // Exhaustive soundness check: every coordinate within ±0.25 of `q` falls in `lo..=hi`.
+        for s in [-0.25, -0.25 - 1e-12, 0.0, 0.25, 0.25 + 1e-12] {
+            let nbr = (q + s).floor() as i64;
+            assert!(
+                (lo..=hi).contains(&nbr),
+                "neighbor cell {nbr} for q={q}, s={s} missed by ({lo}..={hi})"
+            );
+        }
+    }
+}
+
+#[test]
+fn planar_y_sub_bucketing_matches_old_remap_for_dense_same_x_plates() {
+    // >= 256 vertices sharing identical `x` triggers the planar Y-sub-bucket path in `bucket_sort_linear`.
+    let mut points = Vec::with_capacity(4200);
+    for side in [0.0, 0.05] {
+        for y in 0..45 {
+            for z in 0..45 {
+                points.push(Vec3::new(side, y as f64 * 0.1, z as f64 * 0.1));
+            }
+        }
+    }
+    // Add boundary-straddling points right near quarter-grid thresholds (0.25, 0.75 of 4*tol).
+    let tol = 0.025;
+    for k in 0..32 {
+        let base_y = (k as f64) * 4.0 * tol;
+        points.push(Vec3::new(0.0, base_y + tol, 0.0));
+        points.push(Vec3::new(0.0, base_y + 1.0001 * tol, 0.0));
+        points.push(Vec3::new(0.0, base_y + 3.0 * tol, 0.0));
+        points.push(Vec3::new(0.0, base_y + 2.9999 * tol, 0.0));
+    }
+    check(&points, tol);
+    let actual = weld_remap(&points, tol);
+    assert!(actual.indexed_at.is_some(), "dense plate should activate WeldIndex");
+}

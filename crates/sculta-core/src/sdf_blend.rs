@@ -109,8 +109,60 @@ impl SdfMesh {
         best_d2.sqrt()
     }
 
-    /// Exact point-in-solid parity using +X raycast against BVH (jittered to avoid vertex/edge grazes).
-    fn is_inside_point(&self, p: Vec3) -> bool {
+    /// Returns `Some(d)` with exact `d == unsigned_dist(p)` whenever `d <= max_d`, or `None` when
+    /// `unsigned_dist(p) > max_d`, avoiding BVH traversal beyond `max_d`.
+    fn unsigned_dist_capped(&self, p: Vec3, max_d: f64) -> Option<f64> {
+        let pbb = Aabb { min: p, max: p };
+        let mut best_d2 = max_d * max_d;
+        let mut found = false;
+        self.bvh
+            .traverse_closest(&pbb, &mut best_d2, true, |leaf, cur| {
+                for &ti in leaf {
+                    let ab = &self.tri_aabbs[ti as usize];
+                    let dx = (ab.min.x - p.x).max(p.x - ab.max.x).max(0.0);
+                    let dy = (ab.min.y - p.y).max(p.y - ab.max.y).max(0.0);
+                    let dz = (ab.min.z - p.z).max(p.z - ab.max.z).max(0.0);
+                    if dx * dx + dy * dy + dz * dz > *cur {
+                        continue;
+                    }
+                    let t = &self.tris[ti as usize];
+                    let q = closest_pt_on_tri(p, t[0], t[1], t[2]);
+                    let d2 = (q - p).len_sq();
+                    if d2 < *cur || (!found && d2 <= *cur) {
+                        *cur = d2;
+                        found = true;
+                    }
+                }
+                false
+            });
+        found.then(|| best_d2.sqrt())
+    }
+
+    /// Returns `true` iff `p` lies at exact zero distance from at least one triangle of `self`.
+    fn has_point_on_surface(&self, p: Vec3) -> bool {
+        if !aabb_contains(&self.bounds, p) {
+            return false;
+        }
+        let pbb = Aabb { min: p, max: p };
+        let mut zero_d2 = 0.0;
+        self.bvh.traverse_closest(&pbb, &mut zero_d2, true, |leaf, _| {
+            for &ti in leaf {
+                let ab = &self.tri_aabbs[ti as usize];
+                if !aabb_contains(ab, p) {
+                    continue;
+                }
+                let t = &self.tris[ti as usize];
+                let q = closest_pt_on_tri(p, t[0], t[1], t[2]);
+                if (q - p).len_sq() == 0.0 {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Exact point-in-solid parity using +X raycast against BVH with caller-provided scratch buffer.
+    fn is_inside_point_with_scratch(&self, p: Vec3, cands: &mut Vec<u32>) -> bool {
         if !aabb_contains(&self.bounds, p) {
             return false;
         }
@@ -120,10 +172,10 @@ impl SdfMesh {
             min: Vec3::new(p.x, py, pz),
             max: Vec3::new(self.bounds.max.x + 1e-6, py, pz),
         };
-        let mut cands = Vec::new();
-        self.bvh.query_aabb(&ray_bb, 0.0, &mut cands);
+        cands.clear();
+        self.bvh.query_aabb(&ray_bb, 0.0, cands);
         let mut winding = 0i32;
-        for ti in cands {
+        for &ti in cands.iter() {
             let [v0, v1, v2] = self.tris[ti as usize];
             let d1y = v1.y - v0.y;
             let d1z = v1.z - v0.z;
@@ -147,16 +199,76 @@ impl SdfMesh {
         }
         winding != 0
     }
+}
 
-    #[inline]
-    fn signed_dist(&self, p: Vec3) -> f64 {
-        let d = self.unsigned_dist(p);
-        if self.is_inside_point(p) {
-            -d
-        } else {
-            d
+/// Exact separable 3-pass X -> Y -> Z 3x3x3 neighbor-flip detector (`or3_xyz && !and3_xyz`).
+///
+/// Packs 2-bit `(or, and)` state per cell (`bit 0 = any true`, `bit 1 = all true`) so
+/// `flip = (s & 1) != 0 && (s & 2) == 0` is bit-identical to checking all 27 clamped neighbors.
+fn compute_neighbor_flip_3d(grid: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<u8> {
+    let total = nx * ny * nz;
+    let mut buf_x = vec![0u8; total];
+    let mut buf_y = vec![0u8; total];
+    let mut out = vec![0u8; total];
+    if nx == 0 || ny == 0 || nz == 0 {
+        return out;
+    }
+
+    // Pass 1: X 3-tap (peeled borders 0 and nx-1; branch-free interior 1..nx-1)
+    for z in 0..nz {
+        for y in 0..ny {
+            let row = (z * ny + y) * nx;
+            let g = &grid[row..row + nx];
+            let dst = &mut buf_x[row..row + nx];
+            if nx == 1 {
+                dst[0] = if g[0] { 3 } else { 0 };
+            } else {
+                let b0 = g[0];
+                let b1 = g[1];
+                dst[0] = u8::from(b0 || b1) | (u8::from(b0 && b1) << 1);
+                for x in 1..(nx - 1) {
+                    let a = g[x - 1];
+                    let b = g[x];
+                    let c = g[x + 1];
+                    dst[x] = u8::from(a || b || c) | (u8::from(a && b && c) << 1);
+                }
+                let bn2 = g[nx - 2];
+                let bn1 = g[nx - 1];
+                dst[nx - 1] = u8::from(bn2 || bn1) | (u8::from(bn2 && bn1) << 1);
+            }
         }
     }
+
+    // Pass 2: Y 3-tap
+    for z in 0..nz {
+        let plane = z * ny * nx;
+        for y in 0..ny {
+            let r0 = &buf_x[plane + y.saturating_sub(1) * nx..plane + y.saturating_sub(1) * nx + nx];
+            let r1 = &buf_x[plane + y * nx..plane + y * nx + nx];
+            let r2 = &buf_x[plane + (y + 1).min(ny - 1) * nx..plane + (y + 1).min(ny - 1) * nx + nx];
+            let dst = &mut buf_y[plane + y * nx..plane + y * nx + nx];
+            for x in 0..nx {
+                let (a, b, c) = (r0[x], r1[x], r2[x]);
+                dst[x] = ((a | b | c) & 1) | ((a & b & c) & 2);
+            }
+        }
+    }
+
+    // Pass 3: Z 3-tap -> emit 1 iff or_xyz == 1 && and_xyz == 0
+    let plane_stride = ny * nx;
+    for z in 0..nz {
+        let p0 = &buf_y[z.saturating_sub(1) * plane_stride..(z.saturating_sub(1) + 1) * plane_stride];
+        let p1 = &buf_y[z * plane_stride..(z + 1) * plane_stride];
+        let p2 = &buf_y[(z + 1).min(nz - 1) * plane_stride..((z + 1).min(nz - 1) + 1) * plane_stride];
+        let dst = &mut out[z * plane_stride..(z + 1) * plane_stride];
+        for i in 0..plane_stride {
+            let (a, b, c) = (p0[i], p1[i], p2[i]);
+            let o = (a | b | c) & 1;
+            let d = (a & b & c) & 2;
+            dst[i] = u8::from(o != 0 && d == 0);
+        }
+    }
+    out
 }
 
 /// Fast X-scanline Jordan-curve inside/outside grid for a triangle list (same O(T*proj + N^3)
@@ -172,7 +284,8 @@ fn rasterize_inside_grid(
     let inv_h = 1.0 / h;
     let eps_y = 1.137e-7 * h;
     let eps_z = 2.713e-7 * h;
-    let mut scanlines: Vec<Vec<(f64, i32)>> = vec![Vec::new(); ny * nz];
+    let mut scanlines: Vec<smallvec::SmallVec<[(f64, i32); 4]>> =
+        vec![smallvec::SmallVec::new(); ny * nz];
 
     for &[v0, v1, v2] in tris {
         let min_y = v0.y.min(v1.y).min(v2.y);
@@ -274,6 +387,42 @@ fn combine_sdf(da: f64, db: f64, op: SmoothBoolOp, k: f64) -> f64 {
         SmoothBoolOp::Union => smin_poly(da, db, k),
         SmoothBoolOp::Difference => -smin_poly(-da, db, k),
         SmoothBoolOp::Intersection => -smin_poly(-da, -db, k),
+    }
+}
+
+/// Determines which operand meshes can contribute to `combine_sdf` within a probe radius around
+/// `(da, db)` given separation threshold `sep = k + 2*eps + margin`.
+#[inline]
+fn select_blend_meshes(da: f64, db: f64, op: SmoothBoolOp, sep: f64) -> (bool, bool) {
+    match op {
+        SmoothBoolOp::Union => {
+            if da + sep < db {
+                (true, false)
+            } else if db + sep < da {
+                (false, true)
+            } else {
+                (true, true)
+            }
+        }
+        SmoothBoolOp::Difference => {
+            let nb = -db;
+            if da > nb + sep {
+                (true, false)
+            } else if nb > da + sep {
+                (false, true)
+            } else {
+                (true, true)
+            }
+        }
+        SmoothBoolOp::Intersection => {
+            if da > db + sep {
+                (true, false)
+            } else if db > da + sep {
+                (false, true)
+            } else {
+                (true, true)
+            }
+        }
     }
 }
 
@@ -408,30 +557,20 @@ pub fn smooth_boolean(
         max: sdf_b.bounds.max + Vec3::splat(2.0 * h),
     };
 
-    let has_neighbor_flip = |grid: &[bool], x: usize, y: usize, z: usize| -> bool {
-        let c = grid[idx3(x, y, z)];
-        for dz in -1isize..=1 {
-            for dy in -1isize..=1 {
-                for dx in -1isize..=1 {
-                    let nx_i = (x as isize + dx).clamp(0, nx as isize - 1) as usize;
-                    let ny_i = (y as isize + dy).clamp(0, ny as isize - 1) as usize;
-                    let nz_i = (z as isize + dz).clamp(0, nz as isize - 1) as usize;
-                    if grid[idx3(nx_i, ny_i, nz_i)] != c {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    };
+    let flip_a = compute_neighbor_flip_3d(&in_a, nx, ny, nz);
+    let flip_b = compute_neighbor_flip_3d(&in_b, nx, ny, nz);
+
+    // Stage 2a: Determine exact `inside[id] = (phi[id] <= 0.0)` everywhere using capped BVH
+    // queries (`quarter_k = 0.25 * k`). Exact `phi[id]` is cached whenever computed and filled
+    // lazily in Stage 3b only for grid points adjacent to a post-repair sign change.
+    let mut near_mask = vec![false; total];
+    let mut phi_exact = vec![false; total];
+    let quarter_k_cap = (0.25 * k) * (1.0 + 1e-9) + 1e-12;
 
     for z in 1..(nz - 1) {
         let pz = origin.z + (z as f64) * h;
         for y in 1..(ny - 1) {
             let py = origin.y + (y as f64) * h;
-            // Distances at the last evaluated point of this row: the distance field is
-            // 1-Lipschitz, so they bound the next point's distances by the step between them.
-            let mut last: Option<(f64, f64, f64)> = None;
             for x in 1..(nx - 1) {
                 let px = origin.x + (x as f64) * h;
                 let p = Vec3::new(px, py, pz);
@@ -440,35 +579,104 @@ pub fn smooth_boolean(
                 let ib = in_b[id];
                 let in_blend = aabb_contains(&blend_box, p);
                 let near_surf = in_blend
-                    || (aabb_contains(&near_a_box, p) && has_neighbor_flip(&in_a, x, y, z))
-                    || (aabb_contains(&near_b_box, p) && has_neighbor_flip(&in_b, x, y, z));
+                    || (flip_a[id] != 0 && aabb_contains(&near_a_box, p))
+                    || (flip_b[id] != 0 && aabb_contains(&near_b_box, p));
 
-                let val = if near_surf {
-                    let bound = |d: f64, step: f64| (d + step) * (1.0 + 1e-9) + 1e-9 * h;
-                    let (bound_a, bound_b) = last
-                        .map_or((f64::INFINITY, f64::INFINITY), |(lx, da, db)| {
-                            (bound(da, px - lx), bound(db, px - lx))
-                        });
-                    let da_abs = sdf_a.unsigned_dist_within(p, bound_a);
-                    let db_abs = sdf_b.unsigned_dist_within(p, bound_b);
-                    last = Some((px, da_abs, db_abs));
-                    let da = if ia { -da_abs } else { da_abs };
-                    let db = if ib { -db_abs } else { db_abs };
-                    combine_sdf(da, db, op, k)
-                } else {
+                if !near_surf {
                     let raw_in = match op {
                         SmoothBoolOp::Union => ia || ib,
                         SmoothBoolOp::Difference => ia && !ib,
                         SmoothBoolOp::Intersection => ia && ib,
                     };
-                    if raw_in {
-                        -10.0 * h
-                    } else {
-                        10.0 * h
+                    phi[id] = if raw_in { -10.0 * h } else { 10.0 * h };
+                    phi_exact[id] = true;
+                    inside[id] = raw_in;
+                    continue;
+                }
+                near_mask[id] = true;
+
+                // Evaluate `inside[id]` with exact algebraic bounds on `smin_poly`:
+                //   min(a,b) - k/4 <= smin_poly(a,b,k) <= min(a,b)
+                //   |a - b| >= k   ==> smin_poly(a,b,k) == min(a,b)
+                let (is_in, exact_val): (bool, Option<f64>) = match op {
+                    SmoothBoolOp::Union => {
+                        if ia || ib {
+                            // min(da, db) <= 0 ==> smin_poly(da, db, k) <= 0 always.
+                            (true, None)
+                        } else if let Some(da_abs) = sdf_a.unsigned_dist_capped(p, quarter_k_cap) {
+                            let b_cap = (da_abs + k) * (1.0 + 1e-9) + 1e-12;
+                            if let Some(db_abs) = sdf_b.unsigned_dist_capped(p, b_cap) {
+                                let v = combine_sdf(da_abs, db_abs, op, k);
+                                (v <= 0.0, Some(v))
+                            } else {
+                                // db_abs > da_abs + k ==> h_blend == 0 ==> phi == da_abs.
+                                (da_abs <= 0.0, Some(da_abs))
+                            }
+                        } else if let Some(db_abs) = sdf_b.unsigned_dist_capped(p, quarter_k_cap) {
+                            let a_cap = (db_abs + k) * (1.0 + 1e-9) + 1e-12;
+                            if let Some(da_abs) = sdf_a.unsigned_dist_capped(p, a_cap) {
+                                let v = combine_sdf(da_abs, db_abs, op, k);
+                                (v <= 0.0, Some(v))
+                            } else {
+                                (db_abs <= 0.0, Some(db_abs))
+                            }
+                        } else {
+                            // Both da_abs > k/4 and db_abs > k/4 ==> phi > 0 strictly.
+                            (false, None)
+                        }
+                    }
+                    SmoothBoolOp::Difference | SmoothBoolOp::Intersection => {
+                        let b_pos = match op {
+                            SmoothBoolOp::Difference => !ib,
+                            SmoothBoolOp::Intersection => ib,
+                            SmoothBoolOp::Union => unreachable!(),
+                        };
+                        if !ia || !b_pos {
+                            // max(da, db_eff) >= 0 ==> phi >= 0; only <= 0 if on a zero-dist surface.
+                            let on_zero = (!ia && sdf_a.has_point_on_surface(p))
+                                || (!b_pos && sdf_b.has_point_on_surface(p));
+                            if !on_zero {
+                                (false, None)
+                            } else {
+                                let da_abs = sdf_a.unsigned_dist(p);
+                                let db_abs = sdf_b.unsigned_dist(p);
+                                let da = if ia { -da_abs } else { da_abs };
+                                let db = if ib { -db_abs } else { db_abs };
+                                let v = combine_sdf(da, db, op, k);
+                                (v <= 0.0, Some(v))
+                            }
+                        } else if let Some(da_abs) = sdf_a.unsigned_dist_capped(p, quarter_k_cap) {
+                            let b_cap = (da_abs + k) * (1.0 + 1e-9) + 1e-12;
+                            if let Some(db_abs) = sdf_b.unsigned_dist_capped(p, b_cap) {
+                                let da = -da_abs;
+                                let db = if ib { -db_abs } else { db_abs };
+                                let v = combine_sdf(da, db, op, k);
+                                (v <= 0.0, Some(v))
+                            } else {
+                                // db_abs > da_abs + k ==> h_blend == 0 ==> phi == -da_abs <= 0.
+                                (true, Some(-da_abs))
+                            }
+                        } else if let Some(db_abs) = sdf_b.unsigned_dist_capped(p, quarter_k_cap) {
+                            let a_cap = (db_abs + k) * (1.0 + 1e-9) + 1e-12;
+                            if let Some(da_abs) = sdf_a.unsigned_dist_capped(p, a_cap) {
+                                let da = -da_abs;
+                                let db = if ib { -db_abs } else { db_abs };
+                                let v = combine_sdf(da, db, op, k);
+                                (v <= 0.0, Some(v))
+                            } else {
+                                (true, Some(-db_abs))
+                            }
+                        } else {
+                            // Both da_abs > k/4 and db_abs > k/4 ==> phi < 0 strictly.
+                            (true, None)
+                        }
                     }
                 };
-                phi[id] = val;
-                inside[id] = val <= 0.0;
+                if let Some(v) = exact_val {
+                    phi[id] = v;
+                    phi_exact[id] = true;
+                }
+                inside[id] = is_in;
             }
         }
     }
@@ -479,6 +687,7 @@ pub fn smooth_boolean(
                 if x == 0 || y == 0 || z == 0 || x == nx - 1 || y == ny - 1 || z == nz - 1 {
                     let id = idx3(x, y, z);
                     phi[id] = 10.0 * h;
+                    phi_exact[id] = true;
                     inside[id] = false;
                 }
             }
@@ -601,12 +810,53 @@ pub fn smooth_boolean(
         }
     }
 
+    // Stage 3b: Fill exact `phi[id]` only on grid points that are endpoints of a post-repair
+    // 6-connected sign-change edge (the only points read by Surface Nets edge interpolation).
+    for z in 1..(nz - 1) {
+        let pz = origin.z + (z as f64) * h;
+        for y in 1..(ny - 1) {
+            let py = origin.y + (y as f64) * h;
+            let mut last: Option<(f64, f64, f64)> = None;
+            for x in 1..(nx - 1) {
+                let id = idx3(x, y, z);
+                if phi_exact[id] || !near_mask[id] {
+                    continue;
+                }
+                let c = inside[id];
+                let on_edge = inside[id - 1] != c
+                    || inside[id + 1] != c
+                    || inside[id - nx] != c
+                    || inside[id + nx] != c
+                    || inside[id - nx * ny] != c
+                    || inside[id + nx * ny] != c;
+                if !on_edge {
+                    continue;
+                }
+                let px = origin.x + (x as f64) * h;
+                let p = Vec3::new(px, py, pz);
+                let bound = |d: f64, step: f64| (d + step) * (1.0 + 1e-9) + 1e-9 * h;
+                let (bound_a, bound_b) = last
+                    .map_or((f64::INFINITY, f64::INFINITY), |(lx, da, db)| {
+                        (bound(da, px - lx), bound(db, px - lx))
+                    });
+                let da_abs = sdf_a.unsigned_dist_within(p, bound_a);
+                let db_abs = sdf_b.unsigned_dist_within(p, bound_b);
+                last = Some((px, da_abs, db_abs));
+                let da = if in_a[id] { -da_abs } else { da_abs };
+                let db = if in_b[id] { -db_abs } else { db_abs };
+                phi[id] = combine_sdf(da, db, op, k);
+                phi_exact[id] = true;
+            }
+        }
+    }
+
     // 4. Surface Nets dual vertex placement + Newton projection onto exact smooth SDF f(p)=0!
-    let eval_exact = |p: Vec3| -> f64 {
-        let da = sdf_a.signed_dist(p);
-        let db = sdf_b.signed_dist(p);
-        combine_sdf(da, db, op, k)
-    };
+    // Reuses one BVH candidate scratch buffer and applies 1-Lipschitz distance/sign bounds across
+    // cells, finite-difference probes (distance `eps_g` from `p`), and Newton iterations.
+    let mut ray_scratch: Vec<u32> = Vec::with_capacity(64);
+    let lipschitz_bound = |d: f64, step: f64| (d + step) * (1.0 + 1e-9) + 1e-9 * h;
+    // Sign invariance margin above `eps_g` accounts for the ray-jitter (`~2.7e-9`) in `is_inside_point_with_scratch`.
+    let sign_safe_margin = |eps: f64| eps * (1.0 + 1e-6) + 1e-6 * h + 1e-6;
 
     let mut out = PolyMesh::new();
     out.materials = a.materials.clone();
@@ -635,6 +885,8 @@ pub fn smooth_boolean(
         let pz0 = origin.z + (z as f64) * h;
         for y in 0..(ny - 1) {
             let py0 = origin.y + (y as f64) * h;
+            let mut last_a: Option<(Vec3, f64, bool)> = None;
+            let mut last_b: Option<(Vec3, f64, bool)> = None;
             for x in 0..(nx - 1) {
                 let c_ids = [
                     idx3(x, y, z),
@@ -687,19 +939,154 @@ pub fn smooth_boolean(
                 // 2 Newton-Raphson projection steps onto exact smooth SDF zero-isosurface (clamped to cell).
                 let eps_g = h * 0.05;
                 let inv_2eps = 0.5 / eps_g;
+                let sign_thresh = sign_safe_margin(eps_g);
+                let blend_sep_thresh = k + 2.0 * eps_g * (1.0 + 1e-6) + 1e-9;
+
+                let eval_one = |sdf: &SdfMesh,
+                                q: Vec3,
+                                prev: &mut Option<(Vec3, f64, bool)>,
+                                scratch: &mut Vec<u32>|
+                 -> (f64, bool, f64) {
+                    let (bound, inside_q) = match *prev {
+                        Some((lp, ld, li)) => {
+                            let step = (q - lp).len();
+                            let m = sign_safe_margin(step);
+                            let iq = if ld > m {
+                                li
+                            } else {
+                                sdf.is_inside_point_with_scratch(q, scratch)
+                            };
+                            (lipschitz_bound(ld, step), iq)
+                        }
+                        None => (f64::INFINITY, sdf.is_inside_point_with_scratch(q, scratch)),
+                    };
+                    let d_abs = sdf.unsigned_dist_within(q, bound);
+                    *prev = Some((q, d_abs, inside_q));
+                    let signed = if inside_q { -d_abs } else { d_abs };
+                    (d_abs, inside_q, signed)
+                };
+
+                let signed_interval = |prev: Option<(Vec3, f64, bool)>, q: Vec3| -> Option<(f64, f64)> {
+                    let (lp, ld, li) = prev?;
+                    let step = (q - lp).len();
+                    let pad = step * (1.0 + 1e-9) + 1e-9 * h + 1e-9;
+                    let s = if li { -ld } else { ld };
+                    Some((s - pad, s + pad))
+                };
+
                 for _ in 0..2 {
-                    let f0 = eval_exact(p);
+                    // Pick whichever mesh was closer to 0 at its last evaluation so interval
+                    // pruning can skip the inactive mesh altogether outside the blend band.
+                    let prefer_b = match (last_a, last_b) {
+                        (Some((_, la, _)), Some((_, lb, _))) => lb < la,
+                        _ => false,
+                    };
+                    let (f0, opt_a, opt_b) = if !prefer_b {
+                            let (da_abs, ia, da) = eval_one(&sdf_a, p, &mut last_a, &mut ray_scratch);
+                            let skip_b = signed_interval(last_b, p).is_some_and(|(lo_b, hi_b)| match op {
+                                SmoothBoolOp::Union => da + blend_sep_thresh < lo_b,
+                                SmoothBoolOp::Intersection => da > hi_b + blend_sep_thresh,
+                                SmoothBoolOp::Difference => da > (-lo_b) + blend_sep_thresh,
+                            });
+                            if skip_b {
+                                (da, Some((da_abs, ia)), None)
+                            } else {
+                                let (db_abs, ib, db) =
+                                    eval_one(&sdf_b, p, &mut last_b, &mut ray_scratch);
+                                let f0 = combine_sdf(da, db, op, k);
+                                let (need_a, need_b) =
+                                    select_blend_meshes(da, db, op, blend_sep_thresh);
+                                (
+                                    f0,
+                                    need_a.then_some((da_abs, ia)),
+                                    need_b.then_some((db_abs, ib)),
+                                )
+                            }
+                        } else {
+                            let (db_abs, ib, db) = eval_one(&sdf_b, p, &mut last_b, &mut ray_scratch);
+                            let skip_a = signed_interval(last_a, p).is_some_and(|(lo_a, hi_a)| match op {
+                                SmoothBoolOp::Union => db + blend_sep_thresh < lo_a,
+                                SmoothBoolOp::Intersection => db > hi_a + blend_sep_thresh,
+                                SmoothBoolOp::Difference => (-db) > hi_a + blend_sep_thresh,
+                            });
+                            if skip_a {
+                                let f0 = match op {
+                                    SmoothBoolOp::Difference => -db,
+                                    SmoothBoolOp::Union | SmoothBoolOp::Intersection => db,
+                                };
+                                (f0, None, Some((db_abs, ib)))
+                            } else {
+                                let (da_abs, ia, da) =
+                                    eval_one(&sdf_a, p, &mut last_a, &mut ray_scratch);
+                                let f0 = combine_sdf(da, db, op, k);
+                                let (need_a, need_b) =
+                                    select_blend_meshes(da, db, op, blend_sep_thresh);
+                                (
+                                    f0,
+                                    need_a.then_some((da_abs, ia)),
+                                    need_b.then_some((db_abs, ib)),
+                                )
+                            }
+                        };
+
                     if f0.abs() < h * 1e-4 {
                         break;
                     }
-                    let gx = (eval_exact(p + Vec3::new(eps_g, 0.0, 0.0))
-                        - eval_exact(p - Vec3::new(eps_g, 0.0, 0.0)))
+                    let mut eval_probe = |q: Vec3| -> f64 {
+                        match (opt_a, opt_b) {
+                            (Some((da_abs, ia)), None) => {
+                                let qa = sdf_a.unsigned_dist_within(q, lipschitz_bound(da_abs, eps_g));
+                                let qia = if da_abs > sign_thresh {
+                                    ia
+                                } else {
+                                    sdf_a.is_inside_point_with_scratch(q, &mut ray_scratch)
+                                };
+                                if qia { -qa } else { qa }
+                            }
+                            (None, Some((db_abs, ib))) => {
+                                let qb = sdf_b.unsigned_dist_within(q, lipschitz_bound(db_abs, eps_g));
+                                let qib = if db_abs > sign_thresh {
+                                    ib
+                                } else {
+                                    sdf_b.is_inside_point_with_scratch(q, &mut ray_scratch)
+                                };
+                                let qdb = if qib { -qb } else { qb };
+                                match op {
+                                    SmoothBoolOp::Difference => -qdb,
+                                    SmoothBoolOp::Union | SmoothBoolOp::Intersection => qdb,
+                                }
+                            }
+                            (Some((da_abs, ia)), Some((db_abs, ib))) => {
+                                let qa = sdf_a.unsigned_dist_within(q, lipschitz_bound(da_abs, eps_g));
+                                let qia = if da_abs > sign_thresh {
+                                    ia
+                                } else {
+                                    sdf_a.is_inside_point_with_scratch(q, &mut ray_scratch)
+                                };
+                                let qb = sdf_b.unsigned_dist_within(q, lipschitz_bound(db_abs, eps_g));
+                                let qib = if db_abs > sign_thresh {
+                                    ib
+                                } else {
+                                    sdf_b.is_inside_point_with_scratch(q, &mut ray_scratch)
+                                };
+                                combine_sdf(
+                                    if qia { -qa } else { qa },
+                                    if qib { -qb } else { qb },
+                                    op,
+                                    k,
+                                )
+                            }
+                            (None, None) => unreachable!(),
+                        }
+                    };
+                    let gx = (eval_probe(p + Vec3::new(eps_g, 0.0, 0.0))
+                        - eval_probe(p - Vec3::new(eps_g, 0.0, 0.0)))
                         * inv_2eps;
-                    let gy = (eval_exact(p + Vec3::new(0.0, eps_g, 0.0))
-                        - eval_exact(p - Vec3::new(0.0, eps_g, 0.0)))
+                    let gy = (eval_probe(p + Vec3::new(0.0, eps_g, 0.0))
+                        - eval_probe(p - Vec3::new(0.0, eps_g, 0.0)))
                         * inv_2eps;
-                    let gz = (eval_exact(p + Vec3::new(0.0, 0.0, eps_g))
-                        - eval_exact(p - Vec3::new(0.0, 0.0, eps_g)))
+                    let gz = (eval_probe(p + Vec3::new(0.0, 0.0, eps_g))
+                        - eval_probe(p - Vec3::new(0.0, 0.0, eps_g)))
                         * inv_2eps;
                     let g = Vec3::new(gx, gy, gz);
                     let g2 = g.len_sq();
@@ -835,9 +1222,10 @@ fn lost_share(part: &SdfMesh, other: &SdfMesh, kept_inside: bool, made: &SdfMesh
     /// Triangles looked at; more would slow large meshes down.
     const SAMPLES: usize = 20_000;
     let (mut lost, mut all) = (0.0, 0.0);
+    let mut ray = Vec::new();
     for t in part.tris.iter().step_by(part.tris.len() / SAMPLES + 1) {
         let mid = (t[0] + t[1] + t[2]) / 3.0;
-        if other.unsigned_dist(mid) <= k + 2.0 * h || other.is_inside_point(mid) != kept_inside {
+        if other.unsigned_dist(mid) <= k + 2.0 * h || other.is_inside_point_with_scratch(mid, &mut ray) != kept_inside {
             continue;
         }
         let area = 0.5 * (t[1] - t[0]).cross(t[2] - t[0]).len();
@@ -847,4 +1235,117 @@ fn lost_share(part: &SdfMesh, other: &SdfMesh, kept_inside: bool, made: &SdfMesh
         }
     }
     if all > 0.0 { lost / all } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_box, make_cylinder, make_sphere};
+
+    fn naive_neighbor_flip_3d(grid: &[bool], nx: usize, ny: usize, nz: usize) -> Vec<u8> {
+        let mut out = vec![0u8; nx * ny * nz];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let c = grid[(z * ny + y) * nx + x];
+                    let mut flipped = false;
+                    'outer: for dz in -1isize..=1 {
+                        let zz = (z as isize + dz).clamp(0, nz as isize - 1) as usize;
+                        for dy in -1isize..=1 {
+                            let yy = (y as isize + dy).clamp(0, ny as isize - 1) as usize;
+                            for dx in -1isize..=1 {
+                                let xx = (x as isize + dx).clamp(0, nx as isize - 1) as usize;
+                                if grid[(zz * ny + yy) * nx + xx] != c {
+                                    flipped = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    out[(z * ny + y) * nx + x] = u8::from(flipped);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn separable_neighbor_flip_3d_matches_naive_across_shapes_and_boundaries() {
+        for (nx, ny, nz) in [(1, 1, 1), (2, 3, 4), (4, 1, 3), (8, 8, 8), (17, 13, 11)] {
+            let total = nx * ny * nz;
+            // All-false, all-true, single corner impulse, and pseudo-random patterns.
+            let patterns: Vec<Vec<bool>> = vec![
+                vec![false; total],
+                vec![true; total],
+                (0..total).map(|i| i == 0 || i == total - 1).collect(),
+                (0..total)
+                    .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) % 5) < 2)
+                    .collect(),
+            ];
+            for grid in patterns {
+                let expected = naive_neighbor_flip_3d(&grid, nx, ny, nz);
+                let actual = compute_neighbor_flip_3d(&grid, nx, ny, nz);
+                assert_eq!(actual, expected, "mismatch for ({nx},{ny},{nz})");
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_dist_capped_and_surface_contact_match_unbounded() {
+        let b = make_box(2.0, 2.0, 2.0, 0);
+        let sdf = SdfMesh::build(&b).expect("build sdf");
+        let pts = [
+            Vec3::new(1.0, 0.0, 0.0),   // exact face
+            Vec3::new(1.0, 1.0, 1.0),   // exact corner
+            Vec3::new(1.25, 0.0, 0.0),  // 0.25 outside
+            Vec3::new(0.5, 0.25, -0.3), // 0.5 inside
+            Vec3::new(3.0, 4.0, 5.0),   // far outside
+        ];
+        for p in pts {
+            let exact = sdf.unsigned_dist(p);
+            assert_eq!(sdf.has_point_on_surface(p), exact == 0.0, "surface contact at {p:?}");
+            for cap in [0.0, 0.1, 0.25, 0.5, 1.0, 10.0] {
+                let capped = sdf.unsigned_dist_capped(p, cap);
+                if exact <= cap - 1e-12 {
+                    assert_eq!(
+                        capped.map(f64::to_bits),
+                        Some(exact.to_bits()),
+                        "capped({cap}) mismatch at {p:?}"
+                    );
+                } else if exact > cap + 1e-12 {
+                    assert_eq!(capped, None, "expected None for cap={cap} < exact={exact} at {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_blend_meshes_prunes_only_outside_support() {
+        let sep = 0.65;
+        assert_eq!(select_blend_meshes(-0.8, 0.2, SmoothBoolOp::Union, sep), (true, false));
+        assert_eq!(select_blend_meshes(0.5, -0.5, SmoothBoolOp::Union, sep), (false, true));
+        assert_eq!(select_blend_meshes(0.0, 0.2, SmoothBoolOp::Union, sep), (true, true));
+        assert_eq!(select_blend_meshes(0.8, 0.0, SmoothBoolOp::Difference, sep), (true, false));
+        assert_eq!(select_blend_meshes(-0.9, -0.1, SmoothBoolOp::Difference, sep), (false, true));
+        assert_eq!(select_blend_meshes(0.9, 0.1, SmoothBoolOp::Intersection, sep), (true, false));
+        assert_eq!(select_blend_meshes(0.1, 0.9, SmoothBoolOp::Intersection, sep), (false, true));
+    }
+
+    #[test]
+    fn smooth_boolean_all_ops_produce_valid_solids_with_on_surface_grid_alignment() {
+        // Box aligned to integer grid coordinates exercises exact on-surface (`dist == 0`) points.
+        let a = make_box(2.0, 2.0, 2.0, 0);
+        let b = make_cylinder(0.6, 3.0, 16, 1);
+        let s = make_sphere(1.2, 12, 8, 2);
+        for (rhs, op) in [
+            (&b, SmoothBoolOp::Union),
+            (&b, SmoothBoolOp::Difference),
+            (&s, SmoothBoolOp::Intersection),
+        ] {
+            let out = smooth_boolean(&a, rhs, op, 0.2, 0.25, 10).expect("smooth_boolean");
+            let inv = MeshInvariants::compute(&out);
+            assert!(inv.is_valid_solid(), "op={op:?} invalid: {inv:?}");
+            assert!(inv.signed_volume > 0.0, "op={op:?} non-positive volume");
+        }
+    }
 }
