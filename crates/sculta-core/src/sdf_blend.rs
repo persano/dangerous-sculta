@@ -41,29 +41,6 @@ struct SdfMesh {
     bounds: Aabb,
 }
 
-/// Distances to one mesh along a grid row, in order of increasing x. A step changes a distance by
-/// at most its own length, so each result limits the search for the next.
-struct RowDistance<'a> {
-    mesh: &'a SdfMesh,
-    x: f64,
-    dist: f64,
-}
-
-impl<'a> RowDistance<'a> {
-    fn new(mesh: &'a SdfMesh) -> Self {
-        Self { mesh, x: 0.0, dist: f64::INFINITY }
-    }
-
-    /// Unsigned distance at `p`. `h` is the grid spacing and sets the allowance for rounding.
-    fn at(&mut self, p: Vec3, h: f64) -> f64 {
-        let reach = self.dist + (p.x - self.x);
-        self.x = p.x;
-        self.dist = self
-            .mesh
-            .unsigned_dist_within(p, reach * (1.0 + 1e-9) + 1e-9 * h);
-        self.dist
-    }
-}
 
 impl SdfMesh {
     fn build(mesh: &PolyMesh) -> Result<Self, String> {

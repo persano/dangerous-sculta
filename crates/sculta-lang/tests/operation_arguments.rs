@@ -124,7 +124,7 @@ fn issue_774_777_named_mesh_list_warns_and_notes_shadowed_part() {
     .unwrap();
     let w = own(&obs.warnings).join(" | ");
     assert!(
-        w.contains("the earlier part 'posts' is still in the scene and will be exported"),
+        w.contains("The earlier part 'posts' is still in the scene and will be exported"),
         "{w}"
     );
 
