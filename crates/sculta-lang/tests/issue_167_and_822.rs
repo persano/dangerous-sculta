@@ -142,23 +142,23 @@ fn issue_822_per_part_smooth_and_flat_shading_gaps_closed() {
     eval_pipe(
         &mut scene,
         r#"
-        a_wall = box(1, 1, 1, at=(-1.5, 0, 0)) | flat()
-        z_orb  = sphere(0.5, segs=18, rings=12, at=(1.5, 0, 0)) | smooth(80)
-        both   = merge(a_wall, z_orb)
-        both_flat   = merge(a_wall, z_orb) | flat()
-        both_smooth = merge(a_wall, z_orb) | smooth(80)
+        a_step = extrude2d([(0, 0), (1.8, 0), (1.8, 0.5), (0.9, 0.5), (0.9, 1), (0, 1)], 0, 1.2, plane="xz") | flat()
+        z_pear = ellipsoid(0.7, 0.5, 0.9, segs=26, rings=14, at=(-1.5, 0.6, 1)) | smooth(45)
+        both   = merge(a_step, z_pear)
+        both_flat   = merge(a_step, z_pear) | flat()
+        both_smooth = merge(a_step, z_pear) | smooth(80)
         zero_smooth = sphere(0.5, segs=16, rings=10) | smooth(0)
         "#,
     )
     .expect("issue 822 shading script failed");
 
-    // 1. `both` preserves heterogeneous smooth_spans (wall flat, orb smooth).
+    // 1. `both` preserves heterogeneous smooth_spans (step flat, pear smooth).
     let both = scene.get_part("both").unwrap();
     assert_eq!(both.smooth_spans().len(), 2);
-    assert!(both.face_smooth_policy(0).0.is_none(), "wall faces must stay flat");
+    assert!(both.face_smooth_policy(0).0.is_none(), "step faces must stay flat");
     assert!(
         both.face_smooth_policy(both.faces.len() - 1).0.is_some(),
-        "orb faces must stay smooth"
+        "pear faces must stay smooth"
     );
 
     // 2. Scene-level --smooth override must NOT clobber heterogeneous smooth_spans!
@@ -183,30 +183,30 @@ fn issue_822_per_part_smooth_and_flat_shading_gaps_closed() {
     assert!(!zs.has_any_smooth());
     assert_eq!(zs.smooth_angle_deg, None);
 
-    // 5. Verify corner normals on `both` are flat on the box and smooth (averaged) on the sphere.
+    // 5. Verify corner normals on `both` are flat on the step and smooth (averaged) on the pear.
     let (normals, offs) = both.compute_corner_normals_flat();
-    let n_box_faces = scene.get_part("a_wall").unwrap().faces.len();
-    for fi in 0..n_box_faces {
+    let n_step_faces = scene.get_part("a_step").unwrap().faces.len();
+    for fi in 0..n_step_faces {
         let fn_geom = both.face_normal(fi);
         for n in &normals[offs[fi]..offs[fi + 1]] {
             assert!(
                 n.dot(fn_geom) > 0.9999,
-                "flat box face {fi} lost flat shading normal in merged mesh"
+                "flat step face {fi} lost flat shading normal in merged mesh"
             );
         }
     }
-    // Sphere faces have corners whose averaged smooth normals tilt away from the flat triangle normal.
-    let mut smoothed_sphere_corners = 0usize;
-    for fi in n_box_faces..both.faces.len() {
+    // Pear faces have corners whose averaged smooth normals tilt away from the flat triangle normal.
+    let mut smoothed_pear_corners = 0usize;
+    for fi in n_step_faces..both.faces.len() {
         let fn_geom = both.face_normal(fi);
         for n in &normals[offs[fi]..offs[fi + 1]] {
             if n.dot(fn_geom) < 0.999 {
-                smoothed_sphere_corners += 1;
+                smoothed_pear_corners += 1;
             }
         }
     }
     assert!(
-        smoothed_sphere_corners > 20,
-        "merged sphere lost smooth corner normals (only {smoothed_sphere_corners} smoothed)"
+        smoothed_pear_corners > 20,
+        "merged pear lost smooth corner normals (only {smoothed_pear_corners} smoothed)"
     );
 }

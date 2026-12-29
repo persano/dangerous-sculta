@@ -848,7 +848,7 @@ fn extract_analytic_cylinders(mesh: &PolyMesh) -> Vec<AnalyticCylRecord> {
     let diag = bb.size().len().max(1e-9);
     let merge_tol = (1e-4 * diag).max(1e-7);
 
-    let groups = group_cylinder_faces(mesh, &|fi| mesh.faces[fi].verts.len() >= 3, merge_tol);
+    let groups = group_cylinder_faces(mesh, |fi| mesh.faces[fi].verts.len() >= 3, merge_tol);
 
     let mut out = Vec::new();
     for g in groups {
@@ -865,11 +865,13 @@ fn extract_analytic_cylinders(mesh: &PolyMesh) -> Vec<AnalyticCylRecord> {
             continue;
         }
         let axis = canonical_cyl_axis(raw_axis);
-        let Some((t_min, t_max)) = cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
+        let Some((t_min, t_max)) =
+            cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
         else {
             continue;
         };
-        if !(t_max - t_min).is_finite() || t_max - t_min <= 1e-9 {
+        let span = t_max - t_min;
+        if !span.is_finite() || span <= 1e-9 {
             continue;
         }
         // Compute minimum radial distance from cylinder axis to any edge midpoint of `g.faces`
@@ -1467,6 +1469,12 @@ fn closest_dist_sq_accel(
     closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb).0
 }
 
+/// Distance below which two separate parts count as a near gap: the absolute tolerance when given,
+/// otherwise a fraction of the diagonal of their combined bounds.
+fn near_gap_window(grazing_ratio: f64, abs_tolerance: Option<f64>, pair_diag: f64) -> f64 {
+    abs_tolerance.map_or(grazing_ratio * pair_diag, |t| t.max(1e-12))
+}
+
 /// Like [`classify_contact`], taking pre-built per-part [`ContactAccel`] handles.
 /// When `need_disjoint_dist` is `false`, prunes the dual-BVH search above `grazing_max^2`
 /// (preserving bit-exact `min_distance` for all `NearGap` / `FlushContact` / `Intersecting` pairs).
@@ -1488,7 +1496,7 @@ pub(crate) fn classify_contact_with_accel(
     union_bb.include(bbb.min);
     union_bb.include(bbb.max);
     let scale = union_bb.size().len().max(1e-9);
-    let grazing_max = abs_tolerance.map_or(grazing_ratio * scale, |t| t.max(1e-12));
+    let grazing_max = near_gap_window(grazing_ratio, abs_tolerance, scale);
 
     let bb_d2 = aabb_dist_sq(&bba, &bbb);
     if bb_d2 > grazing_max * grazing_max {
@@ -1547,8 +1555,8 @@ pub(crate) fn classify_contact_with_accel(
 }
 
 /// Classify pairwise contact between `a` and `b` using scale-invariant grazing ratio
-/// (`0 < min_dist < grazing_ratio * pair_diag`, or an absolute `abs_tolerance` in model units)
-/// and deep-penetration vs flush-contact disambiguation.
+/// (`0 < clearance < grazing_ratio * pair_diag`), or the absolute window `abs_tolerance` in model
+/// units when given. Returns the kind and the distance between the surfaces.
 pub fn classify_contact(
     a: &PolyMesh,
     b: &PolyMesh,
@@ -1564,7 +1572,7 @@ pub fn classify_contact(
     union_bb.include(bbb.min);
     union_bb.include(bbb.max);
     let scale = union_bb.size().len().max(1e-9);
-    let grazing_max = abs_tolerance.map_or(grazing_ratio * scale, |t| t.max(1e-12));
+    let grazing_max = near_gap_window(grazing_ratio, abs_tolerance, scale);
 
     // Fast AABB lower bound reject
     let bb_d2 = aabb_dist_sq(&bba, &bbb);

@@ -445,24 +445,17 @@ fn tool_import_step(args: &Value, roots: &[PathBuf]) -> std::result::Result<Valu
     }
     let bytes = load_step_bytes_arg(args, roots)?;
     let imported = import_step_bytes(&bytes).map_err(|e| e.to_string())?;
-    let parts: Vec<String> = imported.scene.part_names();
-    let exported = if let Some(out_str) = opt_str(args, "out") {
-        let view = opt_str(args, "view").unwrap_or("iso");
-        let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
-        let written = export_scene_to_path(&imported.scene, Path::new(out_str), view, size)
-            .map_err(|e| e.to_string())?;
-        Some(json!({ "out": out_str, "bytes": written }))
-    } else {
-        None
+    let exported = match opt_str(args, "out") {
+        Some(out) => {
+            let view = opt_str(args, "view").unwrap_or("iso");
+            let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+            let written = export_scene_to_path(&imported.scene, Path::new(out), view, size)
+                .map_err(|e| e.to_string())?;
+            Some((out, written))
+        }
+        None => None,
     };
-    Ok(json!({
-        "summary": imported.summary,
-        "parts": parts,
-        "watertight": imported.is_watertight(),
-        "skipped_faces": imported.skipped_faces,
-        "open_parts": imported.open_parts,
-        "exported": exported
-    }))
+    Ok(imported.report(exported))
 }
 
 fn tool_cnc_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, String> {

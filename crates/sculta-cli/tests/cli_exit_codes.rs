@@ -51,8 +51,9 @@ fn blender_python_exception_fails_json_export() {
 
 #[test]
 fn issue_84_strict_invariant_failure_exits_with_code_3() {
-    // 1. Self-intersecting revolve (bow-tie profile) in --strict mode exits 3
-    let (code, _, stderr) = run_sculta(&["eval", "--strict", "-"], "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n");
+    // 1. A profile that crosses itself revolves into a self-intersecting solid
+    let bow_tie = "a = revolve([(0.2,0),(1,0),(0.2,1),(1,1)])\n";
+    let (code, _, stderr) = run_sculta(&["eval", "--strict", "-"], bow_tie);
     assert_eq!(code, 3, "expected exit code 3 for strict self-intersection, stderr={stderr}");
     assert!(stderr.contains("invariant violation"), "stderr={stderr}");
 
@@ -64,7 +65,7 @@ fn issue_84_strict_invariant_failure_exits_with_code_3() {
     assert_eq!(code2, 3, "expected exit code 3 for overlapping shells, stderr={stderr2}");
 
     // 3. JSON mode still exits 3 on strict invariant failure
-    let (code3, stdout3, _) = run_sculta(&["eval", "--strict", "--json", "-"], "a = revolve([(0.2, 0), (1, 0), (0.2, 1), (1, 1)])\n");
+    let (code3, stdout3, _) = run_sculta(&["eval", "--strict", "--json", "-"], bow_tie);
     assert_eq!(code3, 3, "expected exit code 3 in --json mode, stdout={stdout3}");
     assert!(stdout3.contains("\"ok\":false"), "stdout={stdout3}");
 

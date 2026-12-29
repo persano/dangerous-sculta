@@ -9,7 +9,6 @@
 //! 5. Connected-component BFS winding propagation & outward orientation
 //! 6. Newell-plane ear-clipping boundary hole filling
 
-use crate::sorting::SharedSort as _;
 use crate::curves::{cross2d, ear_clip_2d, pt_in_tri_2d};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
@@ -292,7 +291,7 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
                     }
                 }
                 if !splits.is_empty() {
-                    splits.sort_shared_by(|x, y| x.0.total_cmp(&y.0));
+                    splits.sort_by(|a, b| a.0.total_cmp(&b.0));
                     for (_, bv) in splits {
                         if updated.last().copied() != Some(bv) {
                             updated.push(bv);
@@ -347,7 +346,7 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
                     })
                     .count()
             };
-            live.sort_shared_by(|&a, &b| {
+            live.sort_by(|&a, &b| {
                 let fa = free_edge_count(a);
                 let fb = free_edge_count(b);
                 fa.cmp(&fb).then_with(|| {
@@ -426,9 +425,15 @@ pub fn repair_mesh(mesh: &PolyMesh, opts: &RepairOptions) -> (PolyMesh, RepairRe
         // Boundary half-edge `(u -> v)` exists without opposite `(v -> u)`.
         // Cap faces must traverse `(v -> u)` so every edge gets opposite half-edges!
         let mut cap_next: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (&(u, v), &cnt) in &he_counts {
-            if cnt == 1 && !he_counts.contains_key(&(v, u)) {
-                cap_next.entry(v).or_default().push(u);
+        // Walk the faces, not the map: where loops touch, the order of the ways out of a vertex
+        // decides which loop is traced.
+        for f in &out.faces {
+            let n = f.verts.len();
+            for i in 0..n {
+                let (u, v) = (f.verts[i], f.verts[(i + 1) % n]);
+                if he_counts[&(u, v)] == 1 && !he_counts.contains_key(&(v, u)) {
+                    cap_next.entry(v).or_default().push(u);
+                }
             }
         }
 

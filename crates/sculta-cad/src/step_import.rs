@@ -98,41 +98,51 @@ pub struct StepDocumentSummary {
 pub struct StepImportedScene {
     pub summary: StepDocumentSummary,
     pub scene: Scene,
-    /// Faces of `MANIFOLD_SOLID_BREP` shells that produced no geometry, counted by surface kind
-    /// (e.g. `SURFACE_OF_LINEAR_EXTRUSION`). Non-empty means the import is incomplete.
+    /// Faces that produced no geometry, counted by the kind of their surface.
     pub skipped_faces: BTreeMap<String, usize>,
     /// Names of `MANIFOLD_SOLID_BREP` parts with missing, empty or non-manifold geometry.
     pub open_parts: Vec<String>,
 }
 
 impl StepImportedScene {
-    /// `true` when no face was skipped and every imported solid is a closed manifold.
+    /// Whether every face was tessellated and every solid is closed.
+    #[must_use]
     pub fn is_watertight(&self) -> bool {
         self.skipped_faces.is_empty() && self.open_parts.is_empty()
     }
 
-    /// One-line description of skipped faces and open parts, `None` for a complete import.
+    /// The import as `import-step --json` and the MCP tool report it. `exported` is the path and
+    /// size of the file written from it.
+    #[must_use]
+    pub fn report(&self, exported: Option<(&str, usize)>) -> serde_json::Value {
+        let Self { summary, scene, skipped_faces, open_parts } = self;
+        let written = exported.map(|(out, bytes)| serde_json::json!({ "out": out, "bytes": bytes }));
+        serde_json::json!({
+            "exported": written,
+            "open_parts": open_parts,
+            "parts": scene.part_names(),
+            "skipped_faces": skipped_faces,
+            "summary": summary,
+            "watertight": self.is_watertight(),
+        })
+    }
+
+    /// One line describing what is missing, or `None` for a complete import.
+    #[must_use]
     pub fn defect_summary(&self) -> Option<String> {
-        let mut notes = Vec::new();
-        if !self.skipped_faces.is_empty() {
-            let kinds: Vec<String> = self
-                .skipped_faces
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            notes.push(format!(
-                "{} face(s) not tessellated ({})",
-                self.skipped_faces.values().sum::<usize>(),
-                kinds.join(", ")
-            ));
-        }
-        if !self.open_parts.is_empty() {
-            notes.push(format!(
-                "non-watertight part(s): {}",
-                self.open_parts.join(", ")
-            ));
-        }
-        (!notes.is_empty()).then(|| notes.join("; "))
+        let listed = |all: String, next: String| format!("{all}, {next}");
+        let faces = self
+            .skipped_faces
+            .iter()
+            .map(|(kind, count)| format!("{kind}={count}"))
+            .reduce(listed)
+            .map(|kinds| {
+                let total: usize = self.skipped_faces.values().sum();
+                format!("{total} face(s) not tessellated ({kinds})")
+            });
+        let solids = self.open_parts.iter().cloned().reduce(listed);
+        let solids = solids.map(|names| format!("open or empty solid(s): {names}"));
+        faces.into_iter().chain(solids).reduce(|first, second| format!("{first}; {second}"))
     }
 }
 
@@ -155,20 +165,25 @@ struct RawEntity {
 
 /// Inspect an ISO 10303-21 STEP file without tessellating geometry.
 pub fn inspect_step_bytes(bytes: &[u8]) -> Result<StepDocumentSummary> {
-    if bytes.len() > MAX_STEP_BYTES {
-        return Err(CadError::StepParse(format!(
-            "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
-        )));
-    }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
-    let doc = ParsedStep::parse(text)?;
-    Ok(doc.summarize())
+    Ok(parse_step_bytes(bytes)?.summarize())
 }
 
 /// Import an ISO 10303-21 STEP file into a [`sculta_core::Scene`] with named parts, AP214 colors,
 /// declared model units, and preserved [`AnalyticSurface`] tags.
 pub fn import_step_bytes(bytes: &[u8]) -> Result<StepImportedScene> {
+    let doc = parse_step_bytes(bytes)?;
+    let mut imported = StepImportedScene {
+        summary: doc.summarize(),
+        scene: Scene::new(),
+        skipped_faces: BTreeMap::new(),
+        open_parts: Vec::new(),
+    };
+    imported.scene = doc.build_scene(&mut imported.skipped_faces, &mut imported.open_parts)?;
+    Ok(imported)
+}
+
+/// Parse a STEP file held in memory, refusing one that is too large or not text.
+fn parse_step_bytes(bytes: &[u8]) -> Result<ParsedStep> {
     if bytes.len() > MAX_STEP_BYTES {
         return Err(CadError::StepParse(format!(
             "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
@@ -176,17 +191,7 @@ pub fn import_step_bytes(bytes: &[u8]) -> Result<StepImportedScene> {
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
-    let doc = ParsedStep::parse(text)?;
-    let summary = doc.summarize();
-    let mut skipped_faces = BTreeMap::new();
-    let mut open_parts = Vec::new();
-    let scene = doc.build_scene(&mut skipped_faces, &mut open_parts)?;
-    Ok(StepImportedScene {
-        summary,
-        scene,
-        skipped_faces,
-        open_parts,
-    })
+    ParsedStep::parse(text)
 }
 
 struct ParsedStep {
@@ -330,8 +335,10 @@ impl ParsedStep {
         }
 
         let item_colors = self.extract_item_colors();
+        let mut colors_by_item: Vec<_> = item_colors.iter().collect();
+        colors_by_item.sort_unstable_by_key(|&(&item, _)| item);
         let mut unique_colors: Vec<StepColor> = Vec::new();
-        for c in item_colors.values() {
+        for (_, c) in colors_by_item {
             if !unique_colors.iter().any(|u| {
                 u.name == c.name
                     && (u.rgb[0] - c.rgb[0]).abs() < 1e-4
@@ -419,6 +426,7 @@ impl ParsedStep {
         }
     }
 
+    /// Tessellate every solid into a named part, noting what could not be converted.
     fn build_scene(
         &self,
         skipped_faces: &mut BTreeMap<String, usize>,
@@ -565,11 +573,11 @@ impl ParsedStep {
                 }
                 fi_counter += 1;
                 let Some((bounds, surf_id, raw_same_sense)) = self.parse_advanced_face(fid) else {
-                    let kind = self
-                        .entities
-                        .get(&fid)
-                        .map_or("Unknown", |e| e.kind.as_str());
-                    *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
+                    let kind = match self.entities.get(&fid) {
+                        Some(ent) => ent.kind.clone(),
+                        None => "MISSING_ENTITY".to_string(),
+                    };
+                    *skipped_faces.entry(kind).or_insert(0) += 1;
                     continue;
                 };
                 let same_sense = raw_same_sense == shell_orient;
@@ -688,9 +696,7 @@ impl ParsedStep {
                     }
                 }
                 if mesh.faces.len() == faces_before {
-                    *skipped_faces
-                        .entry(self.surface_kind_name(surf_id))
-                        .or_insert(0) += 1;
+                    *skipped_faces.entry(self.surface_kind_name(surf_id)).or_insert(0) += 1;
                 }
                 if prior_faces.saturating_add(mesh.faces.len()) > MAX_STEP_OUTPUT_FACES {
                     return Err(CadError::StepParse(format!(

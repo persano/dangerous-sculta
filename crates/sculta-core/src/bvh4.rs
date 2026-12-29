@@ -2961,14 +2961,15 @@ impl Bvh4 {
     }
 }
 
-/// Stable descending sort of at most four `(child, lower bound)` entries.
+/// Stable sort of up to four `(child, lower bound)` entries, largest bound first, so the nearest
+/// child is pushed last and popped first.
 #[inline]
-fn sort_farthest_first(lanes: &mut [(u32, f64)]) {
-    for i in 1..lanes.len() {
-        let mut j = i;
-        while j > 0 && lanes[j].1.total_cmp(&lanes[j - 1].1).is_gt() {
-            lanes.swap(j, j - 1);
-            j -= 1;
+fn sort_farthest_first(entries: &mut [(u32, f64)]) {
+    for end in 1..entries.len() {
+        let mut i = end;
+        while i > 0 && entries[i - 1].1.total_cmp(&entries[i].1).is_lt() {
+            entries.swap(i - 1, i);
+            i -= 1;
         }
     }
 }

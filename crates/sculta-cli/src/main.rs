@@ -36,8 +36,9 @@ const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 
 const IMAGE: &str = if PreviewFormat::JPEG_ENABLED { "PNG|JPG|JPEG" } else { "PNG" };
 
+/// The usage line of a command, or `None` when there is no such command.
 fn command_usage(cmd: &str) -> Option<String> {
-    let options = match cmd {
+    let options: String = match cmd {
         "eval" | "lint" => format!(
             "{SCRIPT_OPTIONS} [--out|-o FILE] [--render {IMAGE}] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
         ),
@@ -50,7 +51,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
         "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
-        "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "spec" => "[--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]".into(),
         "doctor" => "[--json]".into(),
         "section" => "--plane x|y|z[=OFFSET]|NX,NY,NZ@OFFSET [--scene|--part NAME] [--out cut.png] [--cutaway cut3d.png] [--view auto] [--json] [file|-]  (--features views)".into(),
         "labels" => "[--scene|--part NAME] [--view VIEW] [--size PX] [--max-faces N] [--max-edges N] [--no-edges] [--out labels.png] [--json] [file|-]  (--features views)".into(),
@@ -68,13 +69,11 @@ fn print_help() {
         "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor",
         "section", "labels", "diff", "version",
     ]
-    .iter()
-    .filter_map(|cmd| command_usage(cmd))
-    .collect::<Vec<_>>()
-    .join("\n  ");
+    .map(|cmd| format!("  {}", command_usage(cmd).expect("listed commands have a usage line")))
+    .join("\n");
     write_stdout_line(&format!(
-        "sculta {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n\
-         USAGE:\n  {usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
+        "sculta {VERSION} — headless 3D modelling for scripts and coding agents\n\n\
+         USAGE:\n{usage}\n  sculta help [subcommand]\n  sculta --help\n\n\
          KEY OPTIONS:\n\
            --scene               Export/render/draw ALL named parts together\n\
                                  (default without --scene exports ONLY the last-modified part)\n\
@@ -91,11 +90,11 @@ fn print_help() {
            --fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
           --chord-tol LEN       Max radial chord error for circular features in model units (#880)\n\
-           --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
+           --strict, --no-strict Reject non-manifold results and Booleans that needed a shifted tool (default: strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --contact-tolerance L Absolute NEAR_GAP window in model units\n\
                                  (default: {general_gap:e} * each pair's bounding-box diagonal, {mechanical_gap:e} with --profile mechanical|print)\n\
-           --report-disjoint     Also list DISJOINT pairs in the contact graph\n\
+           --report-disjoint     List every pair of separate parts with the distance between them\n\
            --allow-floating      Silence the WARN for parts touching neither the rest nor the ground\n\
                                  (checked on every --scene export/render; for exploded views)\n\
            --json                Emit machine-readable JSON observation to stdout\n\
@@ -125,55 +124,61 @@ pub(crate) fn option_value(args: &[String], i: usize) -> Option<&str> {
     Some(value)
 }
 
+/// Report a wrong command line and stop with the exit code for usage errors.
+fn usage_error(problem: &str) -> ! {
+    eprintln!("ERR: {problem}");
+    process::exit(2)
+}
+
+/// The unit named after the `--unit` flag at `args[i]`. A missing or unknown one is a usage error.
+fn unit_argument(args: &[String], i: usize) -> Unit {
+    let Some(name) = option_value(args, i) else {
+        usage_error("--unit requires value (m|cm|mm|um|in|ft)");
+    };
+    Unit::parse(name).unwrap_or_else(|problem| usage_error(&problem))
+}
+
 fn set_input_file(input: &mut Option<String>, arg: &str) {
-    if input.is_some() {
-        eprintln!("ERR: unexpected extra input file '{arg}' (only one script file is accepted)");
-        process::exit(2);
+    if input.replace(arg.to_string()).is_some() {
+        usage_error(&format!("unexpected extra input file '{arg}' (only one script file is accepted)"));
     }
-    *input = Some(arg.to_string());
 }
 
-fn is_help(arg: &str) -> bool {
-    matches!(arg, "--help" | "-h")
-}
+const HELP_FLAGS: [&str; 2] = ["-h", "--help"];
 
-fn unknown_command(cmd: &str) -> ! {
-    if cmd == "docs" {
-        eprintln!("ERR: unknown subcommand 'docs'. Run `sculta spec` for the language reference or `sculta --help` for usage.");
-    } else {
-        eprintln!("ERR: unknown subcommand '{cmd}'. Run `sculta --help`.");
-    }
-    process::exit(2);
+fn unknown_command(name: &str) -> ! {
+    let advice = match name {
+        "docs" => "Run `sculta spec` for the language reference or `sculta --help` for usage.",
+        _ => "Run `sculta --help`.",
+    };
+    usage_error(&format!("unknown subcommand '{name}'. {advice}"))
 }
 
 fn main() {
     sculta_core::import::apply_env_import_limits();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first().map(String::as_str) else {
-        print_help();
-        return;
+    let cmd = args.first().map_or("--help", String::as_str);
+    let topic = match args.get(1) {
+        Some(arg) if cmd == "help" && !HELP_FLAGS.contains(&arg.as_str()) => arg.as_str(),
+        _ => cmd,
     };
-    if is_help(cmd)
-        || (cmd == "help" && args.get(1).is_none_or(|arg| is_help(arg) || arg == "help"))
-    {
+    if topic == "help" || HELP_FLAGS.contains(&topic) {
         print_help();
         return;
     }
     let help_flag = args[1..]
         .iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| is_help(arg));
+        .any(|arg| HELP_FLAGS.contains(&arg.as_str()));
     // `diff --help` is printed by the diff front end itself, with its flags.
     let own_help = cfg!(feature = "views") && cmd == "diff";
     if cmd == "help" || (!matches!(cmd, "--version" | "-V") && help_flag && !own_help) {
-        let topic = if cmd == "help" { &args[1] } else { cmd };
         let usage = command_usage(topic).unwrap_or_else(|| unknown_command(topic));
         write_stdout_line(&format!(
             "USAGE:\n  {usage}\n\n  -h, --help  Print this help"
         ));
         return;
     }
-
     match cmd {
         "version" | "--version" | "-V" => {
             write_stdout_line(&format!("sculta {VERSION}"));
@@ -515,14 +520,7 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--unit" | "-u" => {
-                        if option_value(&args, i).is_none() {
-                            eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
-                            process::exit(2);
-                        }
-                        unit = Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
-                            eprintln!("ERR: {e}");
-                            process::exit(2);
-                        });
+                        unit = unit_argument(&args, i);
                         i += 2;
                     }
                     "--json" => {
@@ -740,7 +738,7 @@ fn main() {
     let mut draw_paths: Vec<PathBuf> = Vec::new();
     let mut blueprint_opts = sculta_core::BlueprintOptions::default();
     let mut render_size: usize = 512;
-    let mut render_view: String = "quad".into();
+    let mut render_view = String::from("quad");
     let mut render_mode = sculta_core::RenderMode::Shaded;
     let mut render_aa = false;
     let mut camera_path = None;
@@ -772,14 +770,7 @@ fn main() {
                 i += 2;
             }
             "--unit" | "-u" => {
-                if option_value(&args, i).is_none() {
-                    eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
-                    process::exit(2);
-                }
-                unit = Some(Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
-                    eprintln!("ERR: {e}");
-                    process::exit(2);
-                }));
+                unit = Some(unit_argument(&args, i));
                 i += 2;
             }
             "--chord-tol" => {
@@ -887,10 +878,10 @@ fn main() {
                     eprintln!("ERR: invalid --size '0': expected positive integer");
                     process::exit(2);
                 }
-                if !(128..=2048).contains(&render_size) {
+                let used = sculta_core::render::preview_size(render_size);
+                if used != render_size {
                     eprintln!(
-                        "WARN: --size {render_size} clamped to {} (supported range 128..=2048)",
-                        render_size.clamp(128, 2048)
+                        "WARN: --size {render_size} is outside 128 to 2048; previews are rendered at {used} px"
                     );
                 }
                 i += 2;
@@ -901,7 +892,7 @@ fn main() {
                     eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
                     process::exit(2);
                 }
-                render_view = args[i + 1].clone();
+                render_view.clone_from(&args[i + 1]);
                 i += 2;
             }
             "--mode" => {
@@ -994,16 +985,15 @@ fn main() {
                     eprintln!("ERR: --contact-tolerance requires a length in model units");
                     process::exit(2);
                 }
-                match args[i + 1].parse::<f64>() {
-                    Ok(t) if t.is_finite() && t > 0.0 => contact_tolerance = Some(t),
-                    _ => {
-                        eprintln!(
-                            "ERR: --contact-tolerance must be a positive finite length (got '{}')",
-                            args[i + 1]
-                        );
-                        process::exit(2);
-                    }
+                let len = args[i + 1].parse::<f64>().unwrap_or(f64::NAN);
+                if !len.is_finite() || len <= 0.0 {
+                    eprintln!(
+                        "ERR: --contact-tolerance must be positive and finite (got '{}')",
+                        args[i + 1]
+                    );
+                    process::exit(2);
                 }
+                contact_tolerance = Some(len);
                 i += 2;
             }
             "--report-disjoint" => {
@@ -1129,8 +1119,8 @@ fn main() {
     }
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
-    if let Some(u) = unit {
-        scene.unit = u;
+    if let Some(unit) = unit {
+        scene.unit = unit;
     }
     if let Some(tol) = chord_tol {
         scene.set_chord_tol(Some(tol));

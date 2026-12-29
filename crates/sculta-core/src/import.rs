@@ -7,6 +7,7 @@ use crate::math::{Aabb, Vec3};
 use crate::mesh::{Material, PolyMesh, Tag, Texture};
 use serde_json::Value;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,6 +135,41 @@ impl PosWeldTable {
             }
             idx = (idx + 1) & mask;
         }
+    }
+}
+
+/// Corners read so far for the current `facet` of an ASCII STL file; `None` between facets.
+#[derive(Default)]
+struct OpenFacet(Option<SmallVec<[Vec3; 3]>>);
+
+impl OpenFacet {
+    fn expect_closed(&self) -> Result<(), &'static str> {
+        match self.0 {
+            None => Ok(()),
+            Some(_) => Err("ASCII STL facet is missing endfacet"),
+        }
+    }
+
+    fn begin(&mut self) -> Result<(), &'static str> {
+        self.expect_closed()?;
+        self.0 = Some(SmallVec::new());
+        Ok(())
+    }
+
+    /// The corner list, provided that it can take one more.
+    fn with_room(&mut self) -> Result<&mut SmallVec<[Vec3; 3]>, &'static str> {
+        match &mut self.0 {
+            None => Err("ASCII STL vertex outside facet"),
+            Some(corners) if corners.len() < 3 => Ok(corners),
+            Some(_) => Err("ASCII STL facet must contain three vertices"),
+        }
+    }
+
+    fn finish(&mut self) -> Result<[Vec3; 3], &'static str> {
+        let corners = self.0.take().ok_or("ASCII STL endfacet without facet")?;
+        corners
+            .into_inner()
+            .map_err(|_| "ASCII STL facet must contain three vertices")
     }
 }
 
@@ -289,11 +325,12 @@ fn weld_key_q(v: Vec3, quant: f64) -> [u64; 3] {
     ]
 }
 
-// OBJ and STL contain explicit coordinates. Weld coincident positions without
+// OBJ and STL store exact coordinates: weld only identical positions instead of
 // snapping distinct vertices to the GLB import grid.
 #[inline]
 fn exact_position_key(v: Vec3) -> [u64; 3] {
-    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+    // Adding positive zero turns -0 into +0 and leaves every other value alone.
+    let bits = |x: f64| (x + 0.0).to_bits();
     [bits(v.x), bits(v.y), bits(v.z)]
 }
 
@@ -357,6 +394,33 @@ pub(crate) fn obj_lines(text: &str) -> impl Iterator<Item = &str> {
     ObjLines(text)
 }
 
+/// Iterate the logical records of an OBJ file. `clean` takes the comment and the trailing whitespace
+/// off a physical line. A line that then ends in a backslash is joined to the next one with a
+/// space; only joined records allocate.
+#[inline]
+pub(crate) fn obj_records<'a>(
+    text: &'a str,
+    clean: impl Fn(&'a str) -> &'a str,
+) -> impl Iterator<Item = Result<Cow<'a, str>, &'static str>> {
+    let mut lines = obj_lines(text).map(clean);
+    std::iter::from_fn(move || {
+        let line = lines.next()?;
+        let Some(head) = line.strip_suffix('\\') else {
+            return Some(Ok(Cow::Borrowed(line)));
+        };
+        let mut pieces = vec![head];
+        for line in lines.by_ref() {
+            if let Some(middle) = line.strip_suffix('\\') {
+                pieces.push(middle);
+            } else {
+                pieces.push(line);
+                return Some(Ok(Cow::Owned(pieces.join(" "))));
+            }
+        }
+        Some(Err("OBJ unfinished line continuation"))
+    })
+}
+
 /// Detect an explicit `# up: Y` or `# up: Z` comment directive in Wavefront OBJ text.
 pub(crate) fn detect_obj_yup_header(text: &str) -> Option<bool> {
     for line in obj_lines(text).take(32) {
@@ -408,21 +472,9 @@ pub fn read_obj_bytes_with_opts(bytes: &[u8], yup: Option<bool>) -> Result<PolyM
     let imported_tag = Tag::from("imported");
 
     let mut face_count = 0;
-    let mut lines = obj_lines(text);
-    let mut continued = String::new();
-    while let Some(line) = lines.next() {
-        // OBJ records can span physical lines. Only copy records that actually wrap.
-        let mut l = obj_line(line);
-        continued.clear();
-        while let Some(prefix) = l.strip_suffix('\\') {
-            continued.push_str(prefix);
-            continued.push(' ');
-            l = obj_line(lines.next().ok_or("OBJ unfinished line continuation")?);
-        }
-        if !continued.is_empty() {
-            continued.push_str(l);
-            l = &continued;
-        }
+    for record in obj_records(text, obj_record_text) {
+        let record = record?;
+        let l: &str = &record;
         if l.is_empty() {
             continue;
         }
@@ -592,8 +644,9 @@ pub fn read_obj_bytes_with_opts(bytes: &[u8], yup: Option<bool>) -> Result<PolyM
     Ok(mesh)
 }
 
+/// One physical OBJ line without its `#` comment and trailing whitespace.
 #[inline]
-fn obj_line(line: &str) -> &str {
+fn obj_record_text(line: &str) -> &str {
     let head = match line.as_bytes().iter().position(|&b| b == b'#') {
         Some(pos) => &line[..pos],
         None => line,
@@ -796,8 +849,26 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let mut line_cache: Vec<(usize, usize, Vec3)> = vec![(0, 0, Vec3::ZERO); CACHE_LEN];
     // Defer welding until a complete facet closes. Never borrow vertices
     // from the next facet to complete a truncated triangle.
-    let mut facet: Option<SmallVec<[Vec3; 3]>> = None;
+    let mut facet = OpenFacet::default();
     let mut face_count = 0usize;
+    let mut add_triangle = |mesh: &mut PolyMesh, corners: [Vec3; 3]| -> Result<(), String> {
+        if face_count >= max_import_faces() {
+            return Err(format!("STL exceeds max face budget ({})", max_import_faces()));
+        }
+        face_count += 1;
+        let tri = corners.map(|p| {
+            let key = exact_position_key(p);
+            let recent = &mut weld_cache[hash_f64_key(key)];
+            if recent.1 == u32::MAX || recent.0 != key {
+                *recent = (key, weld.get_or_insert(key, || mesh.add_vert(p)) as u32);
+            }
+            recent.1 as usize
+        });
+        if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+            mesh.add_face_with_tag(SmallVec::from_slice(&tri), 0, Some(&imported_tag));
+        }
+        Ok(())
+    };
     let tb = text.as_bytes();
     let mut pos = 0usize;
     while pos < tb.len() {
@@ -846,10 +917,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     parse_ascii_vertex_coords(coords_slice)
                 };
                 if let Some(pt_res) = pt_opt {
-                    let vertices = facet.as_mut().ok_or("ASCII STL vertex outside facet")?;
-                    if vertices.len() == 3 {
-                        return Err("ASCII STL facet must contain three vertices".into());
-                    }
+                    let vertices = facet.with_room()?;
                     let pt = pt_res?;
                     if !coords_slice.is_empty() {
                         line_cache[h] = (cs, ce, pt);
@@ -864,47 +932,19 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             }
         } else if b0 == b'f' || b0 == b'F' {
             if starts_with_kw(trimmed, b"facet").is_some() {
-                if facet.is_some() {
-                    return Err("ASCII STL facet is missing endfacet".into());
-                }
-                facet = Some(SmallVec::new());
+                facet.begin()?;
                 true
             } else {
                 false
             }
         } else if b0 == b'e' || b0 == b'E' {
             if starts_with_kw(trimmed, b"endfacet").is_some() {
-                let vertices = facet.take().ok_or("ASCII STL endfacet without facet")?;
-                if vertices.len() != 3 {
-                    return Err("ASCII STL facet must contain three vertices".into());
-                }
-                if face_count >= max_import_faces() {
-                    return Err(format!("STL exceeds max face budget ({})", max_import_faces()));
-                }
-                face_count += 1;
-                let mut tri = [0usize; 3];
-                for (slot, &p) in tri.iter_mut().zip(&vertices) {
-                    let key = exact_position_key(p);
-                    let ci = hash_f64_key(key);
-                    let cached = weld_cache[ci];
-                    if cached.1 != u32::MAX && cached.0 == key {
-                        *slot = cached.1 as usize;
-                    } else {
-                        let idx = weld.get_or_insert(key, || mesh.add_vert(p));
-                        weld_cache[ci] = (key, idx as u32);
-                        *slot = idx;
-                    }
-                }
-                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    mesh.add_face_with_tag(SmallVec::from_slice(&tri), 0, Some(&imported_tag));
-                }
+                add_triangle(&mut mesh, facet.finish()?)?;
                 true
             } else if starts_with_kw(trimmed, b"endloop").is_some() {
                 true
             } else if starts_with_kw(trimmed, b"endsolid").is_some() {
-                if facet.is_some() {
-                    return Err("ASCII STL facet is missing endfacet".into());
-                }
+                facet.expect_closed()?;
                 true
             } else {
                 false
@@ -913,9 +953,7 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             starts_with_kw(trimmed, b"outer").is_some()
         } else if b0 == b's' || b0 == b'S' {
             if starts_with_kw(trimmed, b"solid").is_some() {
-                if facet.is_some() {
-                    return Err("ASCII STL facet is missing endfacet".into());
-                }
+                facet.expect_closed()?;
                 true
             } else {
                 false
@@ -929,71 +967,28 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
         // Exact fallback grammar for non-ASCII whitespace, vertical tabs, or uncommon lines.
         let line = &text[line_start..line_end];
-        let mut nums = line.split_whitespace();
-        let Some(keyword) = nums.next() else { continue };
-        if keyword.eq_ignore_ascii_case("facet") {
-            if facet.is_some() {
-                return Err("ASCII STL facet is missing endfacet".into());
-            }
-            facet = Some(SmallVec::new());
-        } else if keyword.eq_ignore_ascii_case("vertex") {
-            let vertices = facet.as_mut().ok_or("ASCII STL vertex outside facet")?;
-            if vertices.len() == 3 {
-                return Err("ASCII STL facet must contain three vertices".into());
-            }
-            let x: f64 = nums
-                .next()
-                .ok_or("ASCII STL vertex x")?
-                .parse()
-                .map_err(|e| format!("STL x: {e}"))?;
-            let y: f64 = nums
-                .next()
-                .ok_or("ASCII STL vertex y")?
-                .parse()
-                .map_err(|e| format!("STL y: {e}"))?;
-            let z: f64 = nums
-                .next()
-                .ok_or("ASCII STL vertex z")?
-                .parse()
-                .map_err(|e| format!("STL z: {e}"))?;
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err("ASCII STL contains non-finite vertex".into());
-            }
-            vertices.push(Vec3::new(x, y, z));
-        } else if keyword.eq_ignore_ascii_case("endfacet") {
-            let vertices = facet.take().ok_or("ASCII STL endfacet without facet")?;
-            if vertices.len() != 3 {
-                return Err("ASCII STL facet must contain three vertices".into());
-            }
-            if face_count >= max_import_faces() {
-                return Err(format!("STL exceeds max face budget ({})", max_import_faces()));
-            }
-            face_count += 1;
-            let mut tri = [0usize; 3];
-            for (slot, &p) in tri.iter_mut().zip(&vertices) {
-                let key = exact_position_key(p);
-                let ci = hash_f64_key(key);
-                let cached = weld_cache[ci];
-                if cached.1 != u32::MAX && cached.0 == key {
-                    *slot = cached.1 as usize;
-                } else {
-                    let idx = weld.get_or_insert(key, || mesh.add_vert(p));
-                    weld_cache[ci] = (key, idx as u32);
-                    *slot = idx;
+        let mut words = line.split_whitespace();
+        let Some(keyword) = words.next() else { continue };
+        match keyword.to_ascii_lowercase().as_str() {
+            "facet" => facet.begin()?,
+            "endfacet" => add_triangle(&mut mesh, facet.finish()?)?,
+            "solid" | "endsolid" => facet.expect_closed()?,
+            "vertex" => {
+                let vertices = facet.with_room()?;
+                let mut coordinate = |axis: char| -> Result<f64, String> {
+                    let word = words.next().ok_or_else(|| format!("ASCII STL vertex {axis}"))?;
+                    word.parse().map_err(|e| format!("STL {axis}: {e}"))
+                };
+                let point = Vec3::new(coordinate('x')?, coordinate('y')?, coordinate('z')?);
+                if !point.is_finite() {
+                    return Err("ASCII STL contains non-finite vertex".into());
                 }
+                vertices.push(point);
             }
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                mesh.add_face_with_tag(SmallVec::from_slice(&tri), 0, Some(&imported_tag));
-            }
-        } else if facet.is_some()
-            && (keyword.eq_ignore_ascii_case("solid") || keyword.eq_ignore_ascii_case("endsolid"))
-        {
-            return Err("ASCII STL facet is missing endfacet".into());
+            _ => {}
         }
     }
-    if facet.is_some() {
-        return Err("ASCII STL facet is missing endfacet".into());
-    }
+    facet.expect_closed()?;
     if mesh.faces.is_empty() {
         return Err("STL contained no valid triangles".into());
     }
@@ -1659,14 +1654,14 @@ fn read_texcoord0(
     ))
 }
 
-/// An image's media type and encoded bytes.
-type ImageBytes = (&'static str, Arc<[u8]>);
+/// Media type and bytes of an encoded image.
+type EncodedImage = (&'static str, Arc<[u8]>);
 
-/// The glTF images read so far (media type and bytes, or None when one cannot be kept), and
-/// how many more image bytes may be copied: never more than the binary chunk holds, however
-/// many images point at the same bytes.
+/// Encoded images already copied out of a glTF file, by image index (`None`: not usable), and
+/// how many more image bytes may be copied. The budget keeps many images that alias the same
+/// buffer range from multiplying its size.
 struct ImageCache {
-    images: HashMap<usize, Option<ImageBytes>>,
+    images: HashMap<usize, Option<EncodedImage>>,
     budget: usize,
 }
 
@@ -1679,9 +1674,19 @@ fn texture_uv_set(info: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-/// The image a glTF `textureInfo` points at, kept as its PNG or JPEG bytes with its sampler.
-/// Dropped (None) when it samples another UV set than `TEXCOORD_0`, lives outside the GLB
-/// binary chunk, or is not PNG or JPEG. `images` keeps one shared copy per glTF image.
+/// Media type of an encoded image, judged by its first bytes.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
+/// Resolve a glTF `textureInfo` to its encoded image and sampler. Anything that cannot be kept
+/// (another UV set, a broken reference, an unknown format, no budget left) gives `None`.
 fn read_texture(
     info: Option<&Value>,
     gltf: &Value,
@@ -1690,59 +1695,46 @@ fn read_texture(
     base_dir: Option<&Path>,
     cache: &mut ImageCache,
 ) -> Option<Texture> {
+    fn entry<'a>(gltf: &'a Value, list: &str, index: Option<&Value>) -> Option<(usize, &'a Value)> {
+        let i = usize::try_from(index?.as_u64()?).ok()?;
+        Some((i, gltf.get(list)?.get(i)?))
+    }
+
     let info = info?;
     if texture_uv_set(info) != 0 {
         return None;
     }
-    let tex = gltf
-        .get("textures")?
-        .get(usize::try_from(info.get("index")?.as_u64()?).ok()?)?;
-    let src = usize::try_from(tex.get("source")?.as_u64()?).ok()?;
-    let img = gltf.get("images")?.get(src)?;
-    let budget = &mut cache.budget;
-    let (mime, data) = cache
-        .images
-        .entry(src)
-        .or_insert_with(|| {
-            let owned: Vec<u8>;
-            let bytes: &[u8] = if let Some(bv_idx) = img.get("bufferView").and_then(Value::as_u64) {
-                let bv = buffer_views.get(usize::try_from(bv_idx).ok()?)?;
-                let bin = buffer_slice(bv, buffers).ok()?;
-                let off =
-                    usize::try_from(bv.get("byteOffset").and_then(Value::as_u64).unwrap_or(0))
-                        .ok()?;
-                let len = usize::try_from(bv.get("byteLength")?.as_u64()?).ok()?;
-                bin.get(off..off.checked_add(len)?)?
-            } else {
-                let uri = img.get("uri").and_then(Value::as_str)?;
-                owned = resolve_gltf_uri_bytes(uri, base_dir, *budget).ok()?;
-                &owned
-            };
-            // glTF 2.0 "Images": the first bytes identify the format.
-            let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                "image/png"
-            } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                "image/jpeg"
-            } else {
-                return None;
-            };
-            *budget = budget.checked_sub(bytes.len())?;
-            Some((mime, Arc::from(bytes)))
+    let (_, tex) = entry(gltf, "textures", info.get("index"))?;
+    let (source, img) = entry(gltf, "images", tex.get("source"))?;
+
+    let ImageCache { images, budget } = cache;
+    let mut load = || {
+        let owned: Vec<u8>;
+        let bytes: &[u8] = if let Some(bv_idx) = img.get("bufferView").and_then(Value::as_u64) {
+            let bv = buffer_views.get(usize::try_from(bv_idx).ok()?)?;
+            let bin = buffer_slice(bv, buffers).ok()?;
+            let field = |k: &str| usize::try_from(bv.get(k).and_then(Value::as_u64).unwrap_or(0));
+            let off = field("byteOffset").ok()?;
+            bin.get(off..off.checked_add(field("byteLength").ok()?)?)?
+        } else {
+            let uri = img.get("uri").and_then(Value::as_str)?;
+            owned = resolve_gltf_uri_bytes(uri, base_dir, *budget).ok()?;
+            &owned
+        };
+        let mime = sniff_image_mime(bytes)?;
+        *budget = budget.checked_sub(bytes.len())?;
+        Some((mime, Arc::from(bytes)))
+    };
+    let (mime, data) = images.entry(source).or_insert_with(&mut load).clone()?;
+
+    let sampler = entry(gltf, "samplers", tex.get("sampler")).map_or([0; 4], |(_, s)| {
+        ["magFilter", "minFilter", "wrapS", "wrapT"].map(|k| {
+            s.get(k)
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(0)
         })
-        .clone()?;
-    let sampler = tex
-        .get("sampler")
-        .and_then(Value::as_u64)
-        .and_then(|i| gltf.get("samplers")?.get(usize::try_from(i).ok()?))
-        .map(|s| {
-            ["magFilter", "minFilter", "wrapS", "wrapT"].map(|k| {
-                s.get(k)
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u16::try_from(v).ok())
-                    .unwrap_or(0)
-            })
-        })
-        .unwrap_or([0; 4]);
+    });
     let name = img
         .get("name")
         .and_then(Value::as_str)
@@ -2029,17 +2021,16 @@ fn read_gltf_document(
     // Optional compression can coexist with uncompressed fallback data.
     if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
-            let hint = match name {
+            let command = match name {
                 "KHR_draco_mesh_compression" | "EXT_meshopt_compression" => {
-                    "Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                    "gltf-transform copy in.glb out.glb"
                 }
-                "KHR_meshopt_compression" => {
-                    "Write an uncompressed, optimized copy with `gltfpack -i in.glb -o out.glb -noq`."
-                }
+                "KHR_meshopt_compression" => "gltfpack -i in.glb -o out.glb -noq",
                 _ => continue,
             };
             return Err(format!(
-                "GLB requires glTF extension '{name}', which this importer cannot decode. {hint}"
+                "GLB requires glTF extension '{name}', which this importer cannot decode. \
+                 Write an uncompressed copy first: {command}"
             ));
         }
     }

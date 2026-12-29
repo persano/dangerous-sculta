@@ -48,4 +48,4 @@ Review changes on Mondays while development is active. Skip the release if there
 
 ## License
 
-Sculta is licensed under [`GPL-3.0-or-later`](LICENSE).
+Sculta is licensed under the [MIT License](LICENSE).

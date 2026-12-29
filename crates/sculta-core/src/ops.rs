@@ -2,7 +2,6 @@
 //! Includes: extrude, inset, bevel (exact circular/chamfer fillets + general polyhedral bevel),
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 pub use crate::bevel_pro::{
     bevel_edge_pairs_clamped, bevel_edge_pairs_profiled, bevel_vertices, bevel_vertices_profile,
@@ -10,10 +9,11 @@ pub use crate::bevel_pro::{
     VertexBevelPatch, VertexBevelResult, VertexCapCharts,
 };
 use crate::boolean::{
-    boolean_op, check_self_intersections, BoolOp, CollapseIndex, OverlapCheck, SELF_INTERSECTION_BUDGET,
+    boolean_op, check_self_intersections, BoolOp, CollapseIndex, OverlapCheck,
+    SELF_INTERSECTION_BUDGET,
 };
 use crate::curves::{
-    make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect,
+    dist_to_segment_2d, make_extrude_2d_with_holes, poly_area_2d, segs_properly_intersect,
     triangulate_polygon_with_holes_2d,
 };
 use crate::invariants::MeshInvariants;
@@ -58,17 +58,11 @@ pub fn extrude_faces(
     if !offset.is_finite() {
         return Err(format!("extrude: distance must be finite (got {dist})"));
     }
-    // A zero distance would stitch zero-area walls onto a duplicated cap.
     if dist == 0.0 {
         return Err(format!("extrude: distance must be non-zero (got {dist})"));
     }
-
-    // Inward extrusion (offset against the selected faces' own normals) cannot be built by
-    // stitching walls: they would fold back through the solid and the moved cap would pass
-    // through it. It is a pocket: subtract the swept prism from the part instead.
     if offset.dot(own_normal) < 0.0 {
-        let selected: HashSet<usize> = sorted_selected.iter().copied().collect();
-        return extrude_inward_pocket(mesh, &selected, offset, dist, op_id);
+        return extrude_inward_pocket(mesh, &sorted_selected, offset, dist, op_id);
     }
 
     stitch_extrusion(mesh, &sorted_selected, |_| offset, Some(offset), op_id)
@@ -248,85 +242,80 @@ fn stitch_extrusion(
     Ok(out)
 }
 
-/// Inward `extrude`: removes the prism swept by the selected faces along `offset`.
+/// Extrusion against the surface: carve out the volume the selected faces pass through when they
+/// move by `offset`, instead of stitching walls through the solid.
 fn extrude_inward_pocket(
     mesh: &PolyMesh,
-    selected: &HashSet<usize>,
+    selected: &[usize],
     offset: Vec3,
     dist: f64,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    let mut sel_sorted: Vec<usize> = selected.iter().copied().collect();
-    sel_sorted.sort_unstable();
-    let mut tool = PolyMesh::new();
-    let mut top: HashMap<usize, usize> = HashMap::new();
-    let mut bot: HashMap<usize, usize> = HashMap::new();
-    let mut dir_edges: HashSet<(usize, usize)> = HashSet::new();
-    for &fi in &sel_sorted {
-        let fv = &mesh.faces[fi].verts;
-        let n = fv.len();
-        for i in 0..n {
-            let v = fv[i];
-            top.entry(v).or_insert_with(|| {
-                let t = tool.add_vert(mesh.verts[v]);
-                let b = tool.add_vert(mesh.verts[v] + offset);
-                bot.insert(v, b);
-                t
-            });
-            dir_edges.insert((v, fv[(i + 1) % n]));
-        }
+    let mut cutter = pocket_cutter(mesh, selected, offset, op_id);
+    let swept = cutter.signed_volume();
+    if swept < 0.0 {
+        cutter.flip_winding();
     }
-    for &fi in &sel_sorted {
-        let fv = &mesh.faces[fi].verts;
-        let up: SmallVec<[usize; 4]> = fv.iter().map(|v| top[v]).collect();
-        let down: SmallVec<[usize; 4]> = fv.iter().rev().map(|v| bot[v]).collect();
-        tool.add_face(up, op_id, None);
-        tool.add_face(down, op_id, None);
+    if !swept.is_finite() || swept.abs() < 1e-300 {
+        return Err(format!(
+            "extrude: distance {dist} sweeps no volume (the selected faces are parallel to the extrusion direction)"
+        ));
     }
-    let mut walls: Vec<(usize, usize)> = dir_edges
-        .iter()
-        .copied()
-        .filter(|&(u, v)| !dir_edges.contains(&(v, u)))
-        .collect();
-    walls.sort_unstable();
-    for (u, v) in walls {
-        tool.add_face(smallvec![top[&v], top[&u], bot[&u], bot[&v]], op_id, None);
-    }
-    let tool_vol = tool.signed_volume();
-    if !tool_vol.is_finite() || tool_vol.abs() < 1e-300 {
-        return Err(format!("extrude: distance {dist} sweeps no volume (selected faces are parallel to the extrusion direction)"));
-    }
-    if tool_vol < 0.0 {
-        tool.flip_winding();
-    }
-    let mut out = crate::boolean::boolean_op(
-        mesh,
-        &tool,
-        crate::boolean::BoolOp::Difference,
-        Some("extrude"),
-        op_id,
-    )
-    .map_err(|e| format!("extrude: inward distance {dist} could not be cut as a pocket ({e})"))?;
+
+    let mut out = boolean_op(mesh, &cutter, BoolOp::Difference, Some("extrude"), op_id)
+        .map_err(|e| format!("extrude: cutting inward by {dist} failed: {e}"))?;
     if out.faces.is_empty() {
-        return Err(format!("extrude: inward distance {dist} pushes the selected faces through the whole part (nothing would remain)"));
+        return Err(format!(
+            "extrude: distance {dist} cuts through the whole part; nothing would remain"
+        ));
     }
-    let dir = offset.normalized();
-    for fi in 0..out.faces.len() {
-        if out.faces[fi].has_tag("bool:extrude") {
-            let tag = if out.face_normal(fi).dot(dir) < -0.5 {
-                "cap"
-            } else {
-                "wall"
-            };
-            out.faces[fi].add_tag(tag);
-        }
+    // The pocket's floor faces against the direction of travel.
+    let inward = offset.normalized();
+    let roles: Vec<(usize, &str)> = (0..out.faces.len())
+        .filter(|&fi| out.faces[fi].has_tag("bool:extrude"))
+        .map(|fi| (fi, if out.face_normal(fi).dot(inward) < -0.5 { "cap" } else { "wall" }))
+        .collect();
+    for (fi, role) in roles {
+        out.faces[fi].add_tag(role);
     }
     Ok(out)
 }
 
-/// Inset each selected face by a uniform border `amount` wide (every edge offset inward by
-/// `amount` in the face plane), optionally offsetting the inner face along its normal by `depth`.
-/// Errors when the amount is not positive or does not fit the face.
+/// The closed prism that the `selected` faces sweep when they move by `offset`: the faces as its
+/// lid, their moved and reversed copy as its floor, and a wall quad below every edge on the rim of
+/// the selection. It is inside out when the faces move against their winding.
+fn pocket_cutter(mesh: &PolyMesh, selected: &[usize], offset: Vec3, op_id: u32) -> PolyMesh {
+    let mut cutter = PolyMesh::new();
+    // Every lid vertex is directly followed by its floor counterpart.
+    let mut lid_vert: HashMap<usize, usize> = HashMap::new();
+    let mut half_edges = std::collections::BTreeSet::new();
+    for &fi in selected {
+        let mut lid: SmallVec<[usize; 4]> = SmallVec::new();
+        for &v in &mesh.faces[fi].verts {
+            let next = cutter.verts.len();
+            let id = *lid_vert.entry(v).or_insert(next);
+            if id == next {
+                cutter.verts.extend([mesh.verts[v], mesh.verts[v] + offset]);
+            }
+            lid.push(id);
+        }
+        let following = lid.iter().cycle().skip(1);
+        half_edges.extend(lid.iter().copied().zip(following.copied()));
+        let floor: SmallVec<[usize; 4]> = lid.iter().rev().map(|&v| v + 1).collect();
+        cutter.add_face(lid, op_id, None);
+        cutter.add_face(floor, op_id, None);
+    }
+    let rim = half_edges
+        .iter()
+        .filter(|&&(a, b)| a != b && !half_edges.contains(&(b, a)));
+    for &(a, b) in rim {
+        cutter.add_face(smallvec![b, a, a + 1, b + 1], op_id, None);
+    }
+    cutter
+}
+
+/// Replace the selected faces by an inner face with a border of uniform width `amount` around it,
+/// moved along the face normal by `depth`. Fails when the border does not fit on a face.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -500,6 +489,40 @@ pub fn inset_individual_faces(
     Ok(out)
 }
 
+/// How far each corner of a closed loop moves for a border one unit wide. `edge_dir[i]` is the unit
+/// direction of the edge that leaves corner `i`. `None` when a corner folds back on itself.
+fn corner_miters(nrm: Vec3, edge_dir: &[Vec3]) -> Option<SmallVec<[Vec3; 4]>> {
+    let mut arriving = edge_dir.last().map_or(Vec3::ZERO, |&dir| nrm.cross(dir));
+    edge_dir
+        .iter()
+        .map(|&dir| {
+            let leaving = nrm.cross(dir);
+            let from = std::mem::replace(&mut arriving, leaving);
+            let turn = 1.0 + from.dot(leaving);
+            if turn < 1e-6 {
+                None
+            } else {
+                Some((from + leaving) / turn)
+            }
+        })
+        .collect()
+}
+
+/// Border width at which the first edge of the loop shrinks to nothing, infinite when none does.
+fn widest_border(miters: &[Vec3], edge_dir: &[Vec3], edge_len: &[f64]) -> f64 {
+    let ends = miters.iter().zip(miters.iter().cycle().skip(1));
+    ends.zip(edge_dir.iter().zip(edge_len))
+        .map(|((&start, &end), (&dir, &len))| {
+            let growth = (end - start).dot(dir);
+            if growth < -1e-12 {
+                len / -growth
+            } else {
+                f64::INFINITY
+            }
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal single-face inset helper")]
 fn inset_single_face(
     mesh: &PolyMesh,
@@ -514,17 +537,15 @@ fn inset_single_face(
     let f = &mesh.faces[fi];
     let nrm = mesh.face_normal(fi);
     let n = f.verts.len();
-    // True polygon offset: every edge moves inward by `amount` in the face plane, so the
-    // border is `amount` wide on every side (mitered corners).
+    // In-plane direction and length of every edge (faces may be slightly non-planar).
     let mut edge_dir: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
     let mut edge_len: SmallVec<[f64; 4]> = SmallVec::with_capacity(n);
     for i in 0..n {
         let next = if i + 1 < n { i + 1 } else { 0 };
         let e = mesh.verts[f.verts[next]] - mesh.verts[f.verts[i]];
-        // Keep the direction in the face plane (faces may be slightly non-planar).
         let e = e - nrm * e.dot(nrm);
         let l = e.len();
-        if n < 3 || !l.is_finite() || l < 1e-12 || nrm.len_sq() < 0.5 {
+        if n < 3 || nrm.len_sq() < 0.5 || !l.is_finite() || l < 1e-12 {
             return Err(format!(
                 "inset: face {fi} is degenerate (zero-length edge or zero area)"
             ));
@@ -532,29 +553,10 @@ fn inset_single_face(
         edge_dir.push(e / l);
         edge_len.push(l);
     }
-    // Per-unit-amount displacement of each corner (miter of its two edge offsets).
-    let mut corner: SmallVec<[Vec3; 4]> = SmallVec::with_capacity(n);
-    for i in 0..n {
-        let prev = if i == 0 { n - 1 } else { i - 1 };
-        let n_prev = nrm.cross(edge_dir[prev]);
-        let n_next = nrm.cross(edge_dir[i]);
-        let denom = 1.0 + n_prev.dot(n_next);
-        if denom < 1e-6 {
-            return Err(format!(
-                "inset: face {fi} has a corner that folds back on itself; it cannot be offset"
-            ));
-        }
-        corner.push((n_prev + n_next) / denom);
-    }
-    // Each edge shrinks linearly with the amount; the first edge to reach zero sets the limit.
-    let mut max_amount = f64::INFINITY;
-    for i in 0..n {
-        let next = if i + 1 < n { i + 1 } else { 0 };
-        let rate = (corner[next] - corner[i]).dot(edge_dir[i]);
-        if rate < -1e-12 {
-            max_amount = max_amount.min(edge_len[i] / -rate);
-        }
-    }
+    let corner = corner_miters(nrm, &edge_dir).ok_or_else(|| {
+        format!("inset: face {fi} has a corner that folds back on itself; it cannot be offset")
+    })?;
+    let max_amount = widest_border(&corner, &edge_dir, &edge_len);
     if amount >= max_amount * (1.0 - 1e-9) {
         return Err(format!(
             "inset: amount {amount} does not fit face {fi} (a uniform border on it must be narrower than {max_amount:.6})"
@@ -831,28 +833,10 @@ fn inset_coplanar_region(
             chains.push(chain);
         }
 
-        let mut miter: Vec<Vec3> = Vec::with_capacity(nc);
-        for i in 0..nc {
-            let prev = if i == 0 { nc - 1 } else { i - 1 };
-            let n_prev = nrm.cross(edge_dir[prev]);
-            let n_next = nrm.cross(edge_dir[i]);
-            let denom = 1.0 + n_prev.dot(n_next);
-            if denom < 1e-6 {
-                return Err(format!(
-                    "inset: region at face {rep_fi} has a corner that folds back on itself; it cannot be offset"
-                ));
-            }
-            miter.push((n_prev + n_next) / denom);
-        }
-
-        let mut max_amount = f64::INFINITY;
-        for i in 0..nc {
-            let next = if i + 1 < nc { i + 1 } else { 0 };
-            let rate = (miter[next] - miter[i]).dot(edge_dir[i]);
-            if rate < -1e-12 {
-                max_amount = max_amount.min(edge_len[i] / -rate);
-            }
-        }
+        let miter = corner_miters(nrm, &edge_dir).ok_or_else(|| {
+            format!("inset: region at face {rep_fi} has a corner that folds back on itself; it cannot be offset")
+        })?;
+        let max_amount = widest_border(&miter, &edge_dir, &edge_len);
         if amount >= max_amount * (1.0 - 1e-9) {
             return Err(format!(
                 "inset: amount {amount} does not fit region at face {rep_fi} (a uniform border on it must be narrower than {max_amount:.6})"
@@ -1032,61 +1016,13 @@ pub fn bevel_edges(
     bevel_edges_with_warning(mesh, sel, width, segments, op_id).map(|(m, _)| m)
 }
 
-/// Sample `segments + 1` points `(u, v)` along the unit superellipse quadrant `u^r + v^r = 1`
-/// from `(1.0, 0.0)` at `s = 0` to `(0.0, 1.0)` at `s = segments` (`r = -2 * ln(2) / ln(shape)`).
-///
-/// For `shape == 0.5` (`r = 2.0`), uses exact circular angle spacing `(cos, sin)`.
-/// For `shape != 0.5`, uses equal-arc-length resampling across the superellipse so flatter ends
-/// (`shape > 0.5`, G2 zero-curvature joins) receive well-distributed segments (#898).
+/// Cross-section samples of a rounded edge as `(u, v)` pairs from `(1, 0)` to `(0, 1)`; see
+/// [`crate::bevel_pro::sample_superellipse_2d`].
 fn superellipse_arc_points(segments: usize, shape: f64) -> Vec<(f64, f64)> {
-    let mut out = Vec::with_capacity(segments + 1);
-    if segments <= 1 {
-        out.push((1.0, 0.0));
-        out.push((0.0, 1.0));
-        return out;
-    }
-    if (shape - 0.5).abs() <= 1e-12 {
-        for s in 0..=segments {
-            let a = (s as f64) / (segments as f64) * PI * 0.5;
-            out.push((a.cos(), a.sin()));
-        }
-        return out;
-    }
-    let r = -2.0 * std::f64::consts::LN_2 / shape.ln();
-    const FINE: usize = 256;
-    let mut fine: Vec<(f64, f64)> = Vec::with_capacity(FINE + 1);
-    let mut cum: Vec<f64> = Vec::with_capacity(FINE + 1);
-    cum.push(0.0);
-    for i in 0..=FINE {
-        let pt = if i == 0 {
-            (1.0, 0.0)
-        } else if i == FINE {
-            (0.0, 1.0)
-        } else {
-            let a = (i as f64) / (FINE as f64) * PI * 0.5;
-            let (s, c) = a.sin_cos();
-            let scale = (c.powf(r) + s.powf(r)).powf(-1.0 / r);
-            (c * scale, s * scale)
-        };
-        if let Some(&prev) = fine.last() {
-            let ds = (pt.0 - prev.0).hypot(pt.1 - prev.1);
-            cum.push(cum.last().copied().unwrap_or(0.0) + ds);
-        }
-        fine.push(pt);
-    }
-    let total = cum.last().copied().unwrap_or(1.0).max(1e-12);
-    out.push((1.0, 0.0));
-    for s in 1..segments {
-        let target = total * (s as f64) / (segments as f64);
-        let idx = cum.partition_point(|&d| d < target).saturating_sub(1).min(FINE - 1);
-        let seg_l = (cum[idx + 1] - cum[idx]).max(1e-12);
-        let frac = ((target - cum[idx]) / seg_l).clamp(0.0, 1.0);
-        let a = fine[idx];
-        let b = fine[idx + 1];
-        out.push((a.0 + (b.0 - a.0) * frac, a.1 + (b.1 - a.1) * frac));
-    }
-    out.push((0.0, 1.0));
-    out
+    crate::bevel_pro::sample_superellipse_2d(segments, shape)
+        .into_iter()
+        .map(|[u, v]| (u, v))
+        .collect()
 }
 
 /// Bevel selected edges, optionally returning a non-fatal warning (e.g. when `segments > 1`
@@ -1112,7 +1048,7 @@ pub fn bevel_edges_with_shape(
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
     if !width.is_finite() || width <= 0.0 {
-        return Err(format!("bevel: width must be finite and > 0 (got {width})"));
+        return Err(format!("bevel: width must be finite and greater than 0 (got {width})"));
     }
     if !shape.is_finite() || shape <= 0.0 || shape >= 1.0 {
         return Err(format!(
@@ -1454,91 +1390,104 @@ fn poly_has_self_intersection_2d(poly: &[(f64, f64)]) -> bool {
     false
 }
 
-/// Split a closed polygon at its proper self-crossings and return the largest resulting simple
-/// loop whose signed area has the same sign as `orient`. Returns `None` if no such loop exists.
-fn largest_simple_loop_2d(poly: &[(f64, f64)], orient: f64) -> Option<Vec<(f64, f64)>> {
-    let mut stack: Vec<Vec<(f64, f64)>> = vec![poly.to_vec()];
-    let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
-    // Every split removes one crossing and both halves are strictly shorter, so this is bounded.
-    let mut guard = 4 * poly.len() + 16;
-    while let Some(p) = stack.pop() {
-        if guard == 0 {
-            return None;
-        }
-        guard -= 1;
-        let n = p.len();
-        if n < 3 {
-            continue;
-        }
-        let mut hit = None;
-        'scan: for i in 0..n {
-            let a = p[i];
-            let b = p[(i + 1) % n];
-            for j in (i + 2)..n {
-                if i == 0 && j == n - 1 {
-                    continue;
-                }
-                if segs_properly_intersect(a, b, p[j], p[(j + 1) % n]) {
-                    hit = Some((i, j));
-                    break 'scan;
-                }
-            }
-        }
-        match hit {
-            None => {
-                let area = poly_area_2d(&p);
-                if area * orient > 1e-12 && best.as_ref().is_none_or(|(ba, _)| area.abs() > *ba) {
-                    best = Some((area.abs(), p));
-                }
-            }
-            Some((i, j)) => {
-                let (a, b) = (p[i], p[(i + 1) % n]);
-                let (c, d) = (p[j], p[(j + 1) % n]);
-                let r = (b.0 - a.0, b.1 - a.1);
-                let s = (d.0 - c.0, d.1 - c.1);
-                let den = r.0 * s.1 - r.1 * s.0;
-                if den.abs() < 1e-300 {
-                    return None;
-                }
-                let t = ((c.0 - a.0) * s.1 - (c.1 - a.1) * s.0) / den;
-                let x = (a.0 + t * r.0, a.1 + t * r.1);
-                let mut l1 = Vec::with_capacity(j - i + 1);
-                l1.push(x);
-                l1.extend_from_slice(&p[i + 1..=j]);
-                let mut l2 = Vec::with_capacity(n - (j - i) + 1);
-                l2.push(x);
-                l2.extend_from_slice(&p[j + 1..]);
-                l2.extend_from_slice(&p[..=i]);
-                stack.push(l1);
-                stack.push(l2);
-            }
-        }
+/// Crossings allowed per outline vertex before [`resolve_crossed_offset`] gives up.
+const MAX_CROSSINGS_PER_VERTEX: usize = 16;
+
+/// Repair an offset outline that crosses itself, keeping the wall thickness.
+///
+/// `offset` is the simple outline `source` moved sideways by `dist`. Where the solid is narrower
+/// than two walls, the moved walls pass through each other and pinch the outline into several
+/// loops. The largest loop that runs the same way as `source` is kept; the others stay solid
+/// material. Returns `None` if there is no such loop, or if it comes closer to `source` than
+/// `dist`.
+fn resolve_crossed_offset(
+    offset: &[(f64, f64)],
+    source: &[(f64, f64)],
+    dist: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let source_area = poly_area_2d(source);
+    let largest = loops_between_crossings(offset)?
+        .into_iter()
+        .map(|points| (poly_area_2d(&points) * source_area.signum(), points))
+        .filter(|(area, _)| *area > 1e-12)
+        .reduce(|best, next| if next.0 > best.0 { next } else { best })?
+        .1;
+    let kept = simplify_collinear_2d(&largest, 1e-7);
+    if kept.len() < 3 || poly_has_self_intersection_2d(&kept) {
+        return None;
     }
-    best.map(|(_, p)| p)
+
+    // Moving left leads into a counter-clockwise outline and out of a clockwise one.
+    let belongs_inside = (source_area > 0.0) == (dist > 0.0);
+    let wall = dist.abs() * (1.0 - 1e-7);
+    let clears = |p: (f64, f64), outline: &[(f64, f64)]| {
+        (0..outline.len()).all(|i| {
+            dist_to_segment_2d(p, outline[i], outline[(i + 1) % outline.len()]) >= wall
+        })
+    };
+    // Two outlines that do not cross are closest at a vertex of one of them.
+    let thick_enough = kept
+        .iter()
+        .all(|&p| point_in_poly_2d(p, source) == belongs_inside && clears(p, source))
+        && source.iter().all(|&p| clears(p, &kept));
+    thick_enough.then_some(kept)
 }
 
-/// True when every vertex of `offset` lies at least `|dist|` (minus a small tolerance) from every
-/// edge of the source polygon `src`, i.e. the offset loop never cuts a wall thinner than `|dist|`.
-fn offset_loop_clears_boundary_2d(offset: &[(f64, f64)], src: &[(f64, f64)], dist: f64) -> bool {
-    let n = src.len();
-    let min_d = dist.abs() - 1e-7 * dist.abs().max(1e-9);
-    let min_d2 = min_d.max(0.0) * min_d.max(0.0);
-    offset.iter().all(|&p| {
-        (0..n).all(|i| {
-            let a = src[i];
-            let b = src[(i + 1) % n];
-            let ab = (b.0 - a.0, b.1 - a.1);
-            let len_sq = ab.0 * ab.0 + ab.1 * ab.1;
-            let t = if len_sq < 1e-24 {
-                0.0
-            } else {
-                (((p.0 - a.0) * ab.0 + (p.1 - a.1) * ab.1) / len_sq).clamp(0.0, 1.0)
-            };
-            let dx = a.0 + t * ab.0 - p.0;
-            let dy = a.1 + t * ab.1 - p.1;
-            dx * dx + dy * dy >= min_d2
-        })
-    })
+/// Divide a closed polygon at its self-crossings into loops that do not cross themselves.
+/// Returns `None` if it crosses itself unreasonably often.
+fn loops_between_crossings(poly: &[(f64, f64)]) -> Option<Vec<Vec<(f64, f64)>>> {
+    let n = poly.len();
+    let mut crossings: Vec<(f64, f64)> = Vec::new();
+    // For every edge, the crossings on it as (position along the edge, crossing).
+    let mut on_edge: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        for j in (i + 2)..n {
+            let (c, d) = (poly[j], poly[(j + 1) % n]);
+            if (i == 0 && j == n - 1) || !segs_properly_intersect(a, b, c, d) {
+                continue;
+            }
+            if crossings.len() >= MAX_CROSSINGS_PER_VERTEX * n {
+                return None;
+            }
+            let (ab, cd) = ((b.0 - a.0, b.1 - a.1), (d.0 - c.0, d.1 - c.1));
+            let ac = (c.0 - a.0, c.1 - a.1);
+            let det = ab.0 * cd.1 - ab.1 * cd.0;
+            let t = (ac.0 * cd.1 - ac.1 * cd.0) / det;
+            let s = (ac.0 * ab.1 - ac.1 * ab.0) / det;
+            on_edge[i].push((t, crossings.len()));
+            on_edge[j].push((s, crossings.len()));
+            crossings.push((a.0 + ab.0 * t, a.1 + ab.1 * t));
+        }
+    }
+
+    // Walk the polygon. Whenever a crossing is reached for the second time, everything walked
+    // since the first time is a closed loop: cut it off and go on from the crossing.
+    let mut loops = Vec::new();
+    let mut walked: Vec<(f64, f64)> = Vec::new();
+    let mut open_at: Vec<Option<usize>> = vec![None; crossings.len()];
+    let mut open_order: Vec<(usize, usize)> = Vec::new();
+    for (i, stops) in on_edge.iter_mut().enumerate() {
+        walked.push(poly[i]);
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for &(_, crossing) in stops.iter() {
+            if let Some(at) = open_at[crossing] {
+                loops.push(walked.split_off(at));
+                // Crossings met inside the loop now belong to it, not to the rest of the walk.
+                while let Some((position, inner)) = open_order.pop() {
+                    open_at[inner] = None;
+                    if position == at {
+                        break;
+                    }
+                }
+            }
+            open_at[crossing] = Some(walked.len());
+            open_order.push((walked.len(), crossing));
+            walked.push(crossings[crossing]);
+        }
+    }
+    loops.push(walked);
+    Some(loops)
 }
 
 fn loops_disjoint_and_contained(outer: &[(f64, f64)], hole: &[(f64, f64)]) -> bool {
@@ -1824,16 +1773,7 @@ fn offset_polygon_2d(pts: &[(f64, f64)], dist: f64) -> Option<Vec<(f64, f64)>> {
             return None;
         }
         if self_crossing {
-            // Non-adjacent offset fronts can cross without any single edge inverting, e.g. a
-            // gear tooth whose neck is narrower than `2 * dist` while its flank above is wider
-            // (#767). Split the bow-tie at its crossings, keep the main loop, and leave the
-            // pinched-off tooth stubs solid after checking minimum wall clearance.
-            let main = largest_simple_loop_2d(&simp, orig_area)?;
-            let main = simplify_collinear_2d(&main, 1e-7);
-            if main.len() < 3 || !offset_loop_clears_boundary_2d(&main, pts, dist) {
-                return None;
-            }
-            return Some(main);
+            return resolve_crossed_offset(&simp, pts, dist);
         }
         return Some(simp);
     }
@@ -4637,6 +4577,7 @@ pub fn array_linear_bounded(
         inst_bbs.push(ibb);
     }
     if !union_all {
+        // Separate on purpose: lint must not call these copies floating shells.
         acc.placement_count = mesh.placement_count.max(1).saturating_mul(count);
     }
     Ok(acc)
@@ -4760,9 +4701,10 @@ pub fn array_radial(
 }
 
 /// Topology-preserving Quadric Error Metric (QEM) mesh decimation with Edelsbrunner Link-Condition.
-/// Reduces face count toward `target_ratio` (in `(0, 1]`, with a 5% floor) or `target_faces` while keeping
-/// watertight manifold solids watertight (`NM=0`) and preventing normal flips. On inputs
-/// cleared by the strict self-intersection check, only return a cleared simplification.
+///
+/// `target_ratio` is the fraction of triangles to keep, in `(0, 1]` and never less than 5%;
+/// `target_faces` sets an absolute triangle target instead. A mesh that does not intersect itself
+/// is never decimated into one that does, so it can end above the target.
 pub fn decimate_mesh(
     mesh: &PolyMesh,
     target_ratio: f64,
@@ -4772,91 +4714,95 @@ pub fn decimate_mesh(
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("decimate: empty mesh".into());
     }
-    if !target_ratio.is_finite() || target_ratio <= 0.0 || target_ratio > 1.0 {
+    if !(target_ratio > 0.0 && target_ratio <= 1.0) {
         return Err(format!(
-            "decimate: ratio must be finite and in (0, 1] (got {target_ratio}). Use faces= for an absolute target."
+            "decimate: ratio must be greater than 0 and at most 1 (got {target_ratio}); use faces= for an absolute triangle target"
         ));
     }
     let ratio = target_ratio.max(0.05);
-    let mut tris = decimation_triangles(mesh);
+    let tris = decimation_triangles(mesh);
     let orig_tris = tris.len();
-    let mut goal = target_faces
+    let goal = target_faces
         .map(|tf| tf.max(4))
         .unwrap_or_else(|| ((orig_tris as f64) * ratio).round().max(4.0) as usize);
     if orig_tris <= goal {
         return Ok(mesh.clone());
     }
 
-    let clean = check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) == OverlapCheck::Clear;
-    loop {
-        let index = if clean {
-            CollapseIndex::new(mesh.aabb(), &mesh.verts, tris.iter().map(|t| t.0))
-        } else {
-            None
-        };
-        let mut out = decimate_to_goal(mesh, tris, goal, op_id, index);
-        if !clean {
-            return Ok(out);
-        }
-        if check_self_intersections(&out, SELF_INTERSECTION_BUDGET) == OverlapCheck::Clear {
-            out.add_certificates(true, false);
-            return Ok(out);
-        }
-        // Compaction can change the validator's normalization, choice of frame or
-        // candidate budget. In that rare case try a shorter prefix of safe collapses.
-        let collapses = (orig_tris - out.faces.len()) / 2;
-        if collapses <= 1 {
-            let mut original = mesh.clone();
-            original.add_certificates(true, false);
-            return Ok(original);
-        }
-        goal = orig_tris - 2 * (collapses / 2);
-        tris = decimation_triangles(mesh);
+    let is_clear = |m: &PolyMesh| {
+        check_self_intersections(m, SELF_INTERSECTION_BUDGET) == OverlapCheck::Clear
+    };
+    if !is_clear(mesh) {
+        return Ok(decimate_to_goal(mesh, tris, goal, false, op_id));
     }
+
+    // The guard keeps every collapse clear in the input's frame. The output has its own bounds and
+    // hence its own frame, so confirm it there and retry with fewer collapses if that disagrees.
+    let mut out = decimate_to_goal(mesh, tris.clone(), goal, true, op_id);
+    while !is_clear(&out) {
+        // Every collapse removes two triangles. Allow half as many next time.
+        let collapses = orig_tris.saturating_sub(out.faces.len()) / 4;
+        if collapses <= 1 {
+            out = mesh.clone();
+            break;
+        }
+        out = decimate_to_goal(mesh, tris.clone(), orig_tris - 2 * collapses, true, op_id);
+    }
+    out.add_certificates(true, false);
+    Ok(out)
 }
 
+/// Working triangle of the decimator: vertex indices, material and tags.
 type DecimationTri = ([usize; 3], u16, SmallVec<[Tag; 2]>);
 
+/// Triangulate every face, dropping triangles that repeat a vertex.
 fn decimation_triangles(mesh: &PolyMesh) -> Vec<DecimationTri> {
-    let mut tris = Vec::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
-            }
-        }
-    }
+    let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
+    tris.extend(mesh.faces.iter().enumerate().flat_map(|(fi, face)| {
+        mesh.triangulate_face(fi)
+            .into_iter()
+            .filter(|&[a, b, c]| a != b && b != c && c != a)
+            .map(|corners| (corners, face.mat_id, face.tags.clone()))
+    }));
     tris
 }
 
+/// Whether triangle `t` keeps its orientation when the edge `u`-`v` collapses to `p`. Triangles
+/// that vanish with the edge, or have no usable normal to begin with, never object.
 fn preserves_incident_normal(t: [usize; 3], verts: &[Vec3], u: usize, v: usize, p: Vec3) -> bool {
     if t.contains(&u) && t.contains(&v) {
-        return true; // This triangle disappears.
-    }
-    let [a, b, c] = t.map(|i| verts[i]);
-    let old = (b - a).cross(c - a);
-    let old_len = old.len();
-    if old_len < 1e-12 {
         return true;
     }
-    let [a, b, c] = t.map(|i| if i == u || i == v { p } else { verts[i] });
-    let new = (b - a).cross(c - a);
-    let new_len = new.len();
-    new_len >= 1e-12 && old.dot(new) / (old_len * new_len) >= 0.25
+    let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
+    let before = normal(t.map(|i| verts[i]));
+    let before_len = before.len();
+    if before_len < 1e-12 {
+        return true;
+    }
+    let after = normal(t.map(|i| if i == u || i == v { p } else { verts[i] }));
+    let after_len = after.len();
+    after_len >= 1e-12 && before.dot(after) >= 0.25 * before_len * after_len
 }
 
+/// Collapse edges in order of quadric error until at most `goal` triangles are left or no edge
+/// qualifies. With `guarded`, collapses that would make the surface cross itself are refused.
 fn decimate_to_goal(
     mesh: &PolyMesh,
     mut tris: Vec<DecimationTri>,
     goal: usize,
+    guarded: bool,
     op_id: u32,
-    mut index: Option<CollapseIndex>,
 ) -> PolyMesh {
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
 
     let mut verts = mesh.verts.clone();
     let orig_tris = tris.len();
+    let mut index = if guarded {
+        CollapseIndex::new(mesh.aabb(), &verts, tris.iter().map(|(t, _, _)| *t))
+    } else {
+        None
+    };
     // Per-vertex 4x4 symmetric Quadric Error Matrix stored as 10 upper-triangular floats
     #[derive(Clone, Copy, Default)]
     struct Quadric([f64; 10]);
@@ -5140,13 +5086,10 @@ fn decimate_to_goal(
             continue;
         }
 
-        // On a guarded edge an endpoint may keep a thin wall intact even when
-        // the QEM optimum crosses it. Apply the same normal check to each point.
-        let endpoints = [verts[u], verts[v]];
-        let fallback = if index.is_some() { &endpoints[..] } else { &[] };
-        let mut candidates = std::iter::once(item.best_pt)
-            .chain(fallback.iter().copied().filter(|&p| p != item.best_pt));
-        let Some(new_p) = candidates.find(|&p| {
+        // The quadric optimum comes first; guarded runs may fall back to either endpoint.
+        let (pu, pv) = (verts[u], verts[v]);
+        let endpoints = [pu, pv].into_iter().filter(|&p| guarded && p != item.best_pt);
+        let accepted = std::iter::once(item.best_pt).chain(endpoints).find(|&p| {
             p.is_finite()
                 && incident_buf
                     .iter()
@@ -5154,7 +5097,8 @@ fn decimate_to_goal(
                 && index
                     .as_mut()
                     .is_none_or(|idx| idx.try_collapse(u, v, p, &verts, &incident_buf))
-        }) else {
+        });
+        let Some(new_p) = accepted else {
             continue;
         };
 
@@ -5617,8 +5561,11 @@ pub fn extract_mesh_imprint_segments(mesh: &PolyMesh) -> Result<Vec<Seg2D>, Stri
         }
     }
 
-    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(dir_counts.len());
-    for ((u, v), count) in dir_counts {
+    // The segment order decides how the target face is triangulated, so sort away the map's order.
+    let mut outline: Vec<((usize, usize), i32)> = dir_counts.into_iter().collect();
+    outline.sort_unstable();
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(outline.len());
+    for ((u, v), count) in outline {
         if count > 0 {
             let a = pts_2d[u];
             let b = pts_2d[v];
@@ -5773,7 +5720,7 @@ pub fn imprint_curves_on_faces(
                 if let Some(splits) = edge_splits.get(&(v, u)) {
                     changed = true;
                     let mut ordered = splits.clone();
-                    ordered.sort_shared_by(|a, b| b.0.total_cmp(&a.0));
+                    ordered.sort_by(|a, b| b.0.total_cmp(&a.0));
                     for (t_rev, w) in ordered {
                         new_verts.push(w);
                         let t = 1.0 - t_rev;
@@ -6312,7 +6259,7 @@ fn clip_segments_to_polygon_2d(segs: &[Seg2D], poly: &[(f64, f64)], tol: f64) ->
                 }
             }
         }
-        ts.sort_shared_by(f64::total_cmp);
+        ts.sort_by(f64::total_cmp);
         for w in ts.windows(2) {
             let (t0, t1) = (w[0], w[1]);
             if (t1 - t0) * len <= tol {
@@ -6380,7 +6327,7 @@ fn split_crossing_segments_2d(segs: &[Seg2D], tol: f64) -> Vec<Seg2D> {
     }
     let mut out = Vec::with_capacity(n);
     for (i, ts) in splits.iter_mut().enumerate() {
-        ts.sort_shared_by(f64::total_cmp);
+        ts.sort_by(f64::total_cmp);
         let (a, b) = segs[i];
         let ab = (b.0 - a.0, b.1 - a.1);
         let len = ab.0.hypot(ab.1);
@@ -6896,10 +6843,15 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
             *edge_counts.entry((b, c)).or_insert(0) += 1;
             *edge_counts.entry((c, a)).or_insert(0) += 1;
         }
+        // Collected face by face, never by walking the map: this order becomes the order of the new
+        // faces, and with it that of the whole hull.
         let mut horizon: Vec<(usize, usize)> = Vec::new();
-        for (&(u, v), &cnt) in &edge_counts {
-            if cnt == 1 && !edge_counts.contains_key(&(v, u)) {
-                horizon.push((u, v));
+        for &fi in &visible {
+            let [a, b, c] = faces[fi].0;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if edge_counts[&(u, v)] == 1 && !edge_counts.contains_key(&(v, u)) {
+                    horizon.push((u, v));
+                }
             }
         }
         if horizon.is_empty() {

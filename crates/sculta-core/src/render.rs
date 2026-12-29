@@ -6,13 +6,10 @@
 //! overlays, and a zero-dependency pure-Rust PNG encoder (for VLM visual inspection without
 //! needing a GPU, X11/Wayland, or Blender).
 
-use crate::sorting::SharedSort as _;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use crate::simd::F32x4;
 use std::cell::RefCell;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -346,6 +343,7 @@ struct Framebuffer {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
+    /// Coverage per pixel, only for transparent renders (empty otherwise).
     alpha: Vec<u8>,
     zbuf: Vec<f32>,
     tile_w: usize,
@@ -952,20 +950,22 @@ impl PerspectivePaint {
     }
 }
 
-// PNG stores straight colour. Weight the source by its share of output opacity.
+/// Porter-Duff "over" on straight 8-bit colour: lay `src` (`0..255`) over `dst` with weight `a`.
+/// `opacity` is the pixel's entry in the alpha plane; without one the background is opaque.
+/// Truncating keeps opaque previews byte-stable.
 #[inline(always)]
 fn blend_pixel(dst: &mut [u8], opacity: Option<&mut u8>, src: [f32; 3], a: f32) {
-    let (src_weight, dst_weight) = match opacity {
-        Some(dst_a) if *dst_a != 255 => {
-            let behind = (*dst_a as f32 / 255.0) * (1.0 - a);
-            let out = a + behind;
-            *dst_a = (out * 255.0).round() as u8;
-            (a / out, behind / out)
+    let mut weight = a;
+    if let Some(alpha) = opacity {
+        if *alpha < 255 {
+            let below = f32::from(*alpha) / 255.0;
+            let total = a + below * (1.0 - a);
+            *alpha = (total * 255.0).round() as u8;
+            weight = if total > 0.0 { a / total } else { 0.0 };
         }
-        _ => (a, 1.0 - a),
-    };
-    for i in 0..3 {
-        dst[i] = (src[i] * src_weight + dst[i] as f32 * dst_weight).clamp(0.0, 255.0) as u8;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = (f32::from(*d) * (1.0 - weight) + s * weight).clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -3761,13 +3761,10 @@ impl Framebuffer {
             if z - 0.0025 * scale <= self.zbuf[pi] + 0.001 * scale {
                 self.mark_row_span(ly, lx, lx + 1);
                 let ci = pi * 3;
-                if !self.alpha.is_empty() && self.alpha[pi] < 255 {
-                    blend_pixel(
-                        &mut self.rgb[ci..ci + 3],
-                        Some(&mut self.alpha[pi]),
-                        color.map(f32::from),
-                        5.0 / 8.0,
-                    );
+                // Over a see-through pixel the line must also raise its coverage.
+                if let Some(alpha) = self.alpha.get_mut(pi).filter(|a| **a < 255) {
+                    let rgb = &mut self.rgb[ci..ci + 3];
+                    blend_pixel(rgb, Some(alpha), color.map(f32::from), 5.0 / 8.0);
                     continue;
                 }
                 // Crisp dark blend
@@ -3778,80 +3775,76 @@ impl Framebuffer {
         }
     }
 
-    fn glyph_3x5(ch: u8) -> [u8; 5] {
-        match ch.to_ascii_uppercase() {
-            b'-' => [0, 0, 0b111, 0, 0],
-            b'+' => [0, 0b010, 0b111, 0b010, 0],
-            b'.' => [0, 0, 0, 0, 0b010],
-            b':' => [0, 0b010, 0, 0b010, 0],
-            b'/' => [0b001, 0b001, 0b010, 0b100, 0b100],
-            b'0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-            b'1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-            b'2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-            b'3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-            b'4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-            b'5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-            b'6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-            b'7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-            b'8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-            b'9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-            b'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-            b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-            b'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
-            b'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-            b'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
-            b'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
-            b'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
-            b'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
-            b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
-            b'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
-            b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-            b'M' => [0b101, 0b111, 0b101, 0b101, 0b101],
-            b'N' => [0b101, 0b111, 0b111, 0b101, 0b101],
-            b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
-            b'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
-            b'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
-            b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
-            b'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
-            b'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
-            b'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-            b'W' => [0b101, 0b101, 0b101, 0b111, 0b101],
-            b'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-            b'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
-            b'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
-            _ => [0; 5],
+    /// Pixels of a label character as `(column, row)` in a cell 3 wide and 5 high.
+    ///
+    /// Each octal digit is one row from top to bottom, with bit 4 on the left. The letters are
+    /// square blocks with flat tops. Only those that would then read as a digit are rounded or
+    /// notched: `B`, `O` and `S`.
+    fn label_pixels(ch: u8) -> impl Iterator<Item = (i32, i32)> {
+        let rows: u16 = match ch.to_ascii_uppercase() {
+            b'A' => 0o75755,
+            b'B' => 0o75657,
+            b'C' => 0o74447,
+            b'D' => 0o65556,
+            b'E' => 0o74747,
+            b'F' => 0o74744,
+            b'G' => 0o74557,
+            b'H' => 0o55755,
+            b'I' => 0o22222,
+            b'J' => 0o11157,
+            b'K' => 0o56465,
+            b'L' => 0o44447,
+            b'M' => 0o57755,
+            b'N' => 0o75555,
+            b'O' => 0o25552,
+            b'P' => 0o75744,
+            b'Q' => 0o75571,
+            b'R' => 0o75665,
+            b'S' => 0o34716,
+            b'T' => 0o72222,
+            b'U' => 0o55557,
+            b'V' => 0o55522,
+            b'W' => 0o55775,
+            b'X' => 0o55255,
+            b'Y' => 0o55722,
+            b'Z' => 0o71247,
+            b'0' => 0o75557,
+            b'1' => 0o26227,
+            b'2' => 0o71747,
+            b'3' => 0o71717,
+            b'4' => 0o55711,
+            b'5' => 0o74717,
+            b'6' => 0o74757,
+            b'7' => 0o71222,
+            b'8' => 0o75757,
+            b'9' => 0o75717,
+            b'+' => 0o02720,
+            b'-' => 0o00700,
+            b'.' => 0o00002,
+            b':' => 0o02020,
+            b'/' => 0o11244,
+            _ => 0,
+        };
+        (0..15)
+            .filter(move |cell| rows & (0o40000 >> cell) != 0)
+            .map(|cell| (cell % 3, cell / 3))
+    }
+
+    fn draw_label(&mut self, x: i32, y: i32, text: &str) {
+        for (left, ch) in (x..).step_by(8).zip(text.bytes()) {
+            for (col, row) in Self::label_pixels(ch) {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    self.set_px(left + col * 2 + dx, y + row * 2 + dy, 70, 82, 102);
+                }
+            }
         }
     }
 
-    fn draw_label(&mut self, mut x: i32, y: i32, text: &str) {
-        for ch in text.bytes() {
-            let glyph = Self::glyph_3x5(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..3 {
-                    if (bits >> (2 - col)) & 1 != 0 {
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                self.set_px(x + col * 2 + dx, y + row as i32 * 2 + dy, 70, 82, 102);
-                            }
-                        }
-                    }
-                }
+    fn draw_label_small(&mut self, x: i32, y: i32, text: &str, [r, g, b]: [u8; 3]) {
+        for (left, ch) in (x..).step_by(4).zip(text.bytes()) {
+            for (col, row) in Self::label_pixels(ch) {
+                self.set_px(left + col, y + row, r, g, b);
             }
-            x += 8;
-        }
-    }
-
-    fn draw_label_small(&mut self, mut x: i32, y: i32, text: &str, color: [u8; 3]) {
-        for ch in text.bytes() {
-            let glyph = Self::glyph_3x5(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..3 {
-                    if (bits >> (2 - col)) & 1 != 0 {
-                        self.set_px(x + col, y + row as i32, color[0], color[1], color[2]);
-                    }
-                }
-            }
-            x += 4;
         }
     }
 
@@ -3894,24 +3887,29 @@ impl OrthoCam {
     }
 }
 
-fn project_view_bounds<'a>(verts: impl IntoIterator<Item = &'a Vec3>, cam: &OrthoCam) -> (f64, f64, f64, f64, f64, f64) {
-    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &p in verts {
-        let u = p.dot(cam.right);
-        let v = p.dot(cam.up);
-        let d = p.dot(cam.fwd);
-        u_min = u_min.min(u);
-        u_max = u_max.max(u);
-        v_min = v_min.min(v);
-        v_max = v_max.max(v);
-        d_min = d_min.min(d);
-        d_max = d_max.max(d);
+/// Bounds of `verts` along the camera axes: right, up, then forward, each as `(min, max)`.
+fn project_view_bounds<'a>(
+    verts: impl IntoIterator<Item = &'a Vec3>,
+    cam: &OrthoCam,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let mut lo = Vec3::splat(f64::INFINITY);
+    let mut hi = Vec3::splat(f64::NEG_INFINITY);
+    for p in verts {
+        let q = Vec3::new(p.dot(cam.right), p.dot(cam.up), p.dot(cam.fwd));
+        lo = lo.min(q);
+        hi = hi.max(q);
     }
-    (u_min, u_max, v_min, v_max, d_min, d_max)
+    (lo.x, hi.x, lo.y, hi.y, lo.z, hi.z)
 }
 
+/// Midpoint and extent of a projected range. The extent is kept positive so that a model seen
+/// edge-on, or a single point, can still be scaled to its panel.
+#[inline]
+fn mid_and_span(min: f64, max: f64) -> (f64, f64) {
+    (0.5 * (min + max), (max - min).max(1e-9))
+}
+
+/// Label, camera and viewport (`x0, y0, x1, y1` in pixels) of one rendered panel.
 type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 
 #[cfg(test)]
@@ -4265,12 +4263,13 @@ impl RenderMode {
     }
 }
 
-/// Named preview settings. Defaults preserve the labelled RGB studio view.
-#[derive(Clone, Copy, Default)]
+/// Appearance of a named preview. The default is the labelled view on the opaque studio
+/// background.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PreviewOptions {
-    /// Write an RGBA PNG with a transparent background.
+    /// Write RGBA with a transparent background instead of opaque RGB.
     pub transparent: bool,
-    /// Omit view names and quad dividers, and centre each view.
+    /// Leave out view names and quad dividers, and centre each view in its whole panel.
     pub hide_labels: bool,
     /// Visual diagnostic mode (`Shaded`, `Section`, `Wire`, or `Scale`).
     pub mode: RenderMode,
@@ -4735,7 +4734,7 @@ impl DrawList {
                     let first = corner_start;
                     corner_start += nv_f;
                     let n = data.face_normals[fi];
-                    if n.len_sq() <= 1e-18 {
+                    if n.len_sq() < 0.5 {
                         continue;
                     }
                     let normals = &all_cn[first..corner_start];
@@ -4841,7 +4840,7 @@ impl DrawList {
             // Advance even for degenerate faces that emit no triangles.
             let first = corner_start;
             corner_start += nv_f;
-            if n.len_sq() <= 1e-18 {
+            if n.len_sq() < 0.5 {
                 continue;
             }
             let blend_slot = translucent_faces.len() as u32;
@@ -4922,7 +4921,7 @@ impl DrawList {
 #[cfg(not(target_arch = "wasm32"))]
 mod quad_pool {
     use super::{
-        apply_iso_ground_shadow, apply_ssao_and_silhouettes, norm3, project_view_bounds,
+        apply_iso_ground_shadow, apply_ssao_and_silhouettes, norm3, mid_and_span, project_view_bounds,
         projection, rotate_rgb, v3_f32, DrawList, Framebuffer, IsoShadowProj, OnceLock, PbrMatCache,
         PreviewOptions, PreviewPart, RefCell, StudioRig, Vec3, ViewSpec,
     };
@@ -5129,16 +5128,14 @@ mod quad_pool {
             Some(b) => (b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z),
             None => project_view_bounds(job.parts.iter().flat_map(|p| &p.mesh.verts), &cam),
         };
-        let u_mid = 0.5 * (u_min + u_max);
-        let v_mid = 0.5 * (v_min + v_max);
-        let u_span = (u_max - u_min).max(1e-4);
-        let v_span = (v_max - v_min).max(1e-4);
-        let d_span = (d_max - d_min).max(1e-4);
+        let (u_mid, u_span) = mid_and_span(u_min, u_max);
+        let (v_mid, v_span) = mid_and_span(v_min, v_max);
+        let (_, d_span) = mid_and_span(d_min, d_max);
         let inv_d_span = 1.0 / d_span;
         let label_pad = if job.options.hide_labels { 0.0 } else { 22.0f64.min(vph * 0.12) };
         let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
         let cx = vp.0 as f64 + 0.5 * vpw;
-        let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+        let cy = vp.1 as f64 + label_pad + 0.5 * (vph - label_pad);
 
         let screen = |u: f64, v: f64, depth: f64| {
             let sx = cx + (u - u_mid) * scale;
@@ -5703,11 +5700,9 @@ fn render_framebuffer(
                         Some(b) => (b.min.x, b.max.x, b.min.y, b.max.y, b.min.z, b.max.z),
                         None => project_view_bounds(vertices(), cam),
                     };
-                    let u_mid = 0.5 * (u_min + u_max);
-                    let v_mid = 0.5 * (v_min + v_max);
-                    let u_span = (u_max - u_min).max(1e-4);
-                    let v_span = (v_max - v_min).max(1e-4);
-                    let d_span = (d_max - d_min).max(1e-4);
+                    let (u_mid, u_span) = mid_and_span(u_min, u_max);
+                    let (v_mid, v_span) = mid_and_span(v_min, v_max);
+                    let (_, d_span) = mid_and_span(d_min, d_max);
                     let inv_d_span = 1.0 / d_span;
                     let label_pad1 = if options.hide_labels { 0.0 } else { 22.0f64.min(vph1 * 0.12) };
                     let (left_pad1, bot_pad1, fill_frac) = if options.mode == RenderMode::Scale {
@@ -6057,7 +6052,6 @@ fn render_framebuffer(
                 }
             }
         }
-
         if views.len() > 1 && !options.hide_labels {
             fb.dirty_quad_dividers = true;
             for x in 0..width as i32 {
@@ -6079,11 +6073,7 @@ fn render_framebuffer(
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
 /// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
 pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
-    let bytes = render_quad_png_bytes(mesh, size)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    crate::export::save_file(path, &render_quad_png_bytes(mesh, size)?)
 }
 
 /// True when an orthographic quad panel would show only a thin edge strip: its
@@ -6097,67 +6087,50 @@ fn quad_panel_edge_on(a: f64, b: f64) -> bool {
 }
 
 /// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
-/// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
+/// Every panel is scaled to its own projection, so long parts stay readable.
 /// An orthographic panel whose projected extents differ by more than 8:1 would
 /// show only an edge, so it is swapped for an isometric from another corner
 /// (labelled ISO-B/-L/-F) instead (#462). Balanced parts keep F/R/T/ISO.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
-    render_view_png_with_options(mesh, size, "quad", PreviewOptions::default())
+    render_view_png_bytes(mesh, size, "quad")
 }
 
 /// The four quad panels for a part with `extents`, at total `size` pixels:
 /// F/R/T/ISO, with any edge-on orthographic panel swapped for the next
 /// alternate-corner isometric (see `quad_panel_edge_on`).
 fn quad_view_specs(extents: Vec3, size: usize) -> [ViewSpec<'static>; 4] {
-    let half = size / 2;
-    // Alternate isometric corners, consumed in panel order by swapped panels.
-    // Each entry: (label, look direction); the camera sits opposite it.
-    let alt_isos: [(&'static str, Vec3); 3] = [
+    let half = (size / 2) as i32;
+    let spans = [(0, half), (half, size as i32)];
+    // Label, look direction, up direction and, for orthographic views, the projected extents.
+    let panels = [
+        ("F", Vec3::new(0.0, 1.0, 0.0), Vec3::Z, Some((extents.x, extents.z))),
+        ("R", Vec3::new(-1.0, 0.0, 0.0), Vec3::Z, Some((extents.y, extents.z))),
+        ("T", Vec3::new(0.0, 0.0, -1.0), Vec3::Y, Some((extents.x, extents.y))),
+        ("ISO", Vec3::new(-1.0, 1.0, -0.78), Vec3::Z, None),
+    ];
+    // Isometric views that take the place of edge-on panels, in this order. The camera sits
+    // opposite the look direction.
+    let mut spares = [
         ("ISO-B", Vec3::new(-1.0, -1.0, -0.78)), // from back-right-above
         ("ISO-L", Vec3::new(1.0, -1.0, -0.78)),  // from back-left-above
         ("ISO-F", Vec3::new(1.0, 1.0, -0.78)),   // from front-left-above
-    ];
-    let mut alt = alt_isos.iter();
-    let mut panel = |label: &'static str,
-                     cam: OrthoCam,
-                     proj: (f64, f64),
-                     vp: (i32, i32, i32, i32)|
-     -> ViewSpec<'static> {
-        if quad_panel_edge_on(proj.0, proj.1) {
-            if let Some(&(alt_label, dir)) = alt.next() {
-                return (alt_label, OrthoCam::from_dir(dir, Vec3::Z), vp);
-            }
-        }
-        (label, cam, vp)
-    };
-    [
-        panel(
-            "F",
-            OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z),
-            (extents.x, extents.z),
-            (0, 0, half as i32, half as i32),
-        ),
-        panel(
-            "R",
-            OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z),
-            (extents.y, extents.z),
-            (half as i32, 0, size as i32, half as i32),
-        ),
-        panel(
-            "T",
-            OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y),
-            (extents.x, extents.y),
-            (0, half as i32, half as i32, size as i32),
-        ),
-        (
-            "ISO",
-            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
-            (half as i32, half as i32, size as i32, size as i32),
-        ),
     ]
+    .into_iter();
+    std::array::from_fn(|i| {
+        let (label, direction, up, projected) = panels[i];
+        let edge_on = projected.is_some_and(|(across, along)| quad_panel_edge_on(across, along));
+        let spare = if edge_on { spares.next() } else { None };
+        let (label, camera) = match spare {
+            Some((label, direction)) => (label, OrthoCam::from_dir(direction, Vec3::Z)),
+            None => (label, OrthoCam::from_dir(direction, up)),
+        };
+        let ((left, right), (top, bottom)) = (spans[i % 2], spans[i / 2]);
+        (label, camera, (left, top, right, bottom))
+    })
 }
 
-/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
+/// Render one named view (or the quad sheet) to PNG bytes: `quad`/`all`, `front`/`f`, `back`/`b`,
+/// `right`/`r`, `left`/`l`, `top`/`t` or `iso`/`hero`, in any case.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
     render_view_png_with_options(mesh, size, view, PreviewOptions::default())
 }
@@ -6257,11 +6230,7 @@ pub fn render_view_png_file_with_options(
     view: &str,
     options: PreviewOptions,
 ) -> Result<(), String> {
-    let bytes = render_view_png_with_options(mesh, size, view, options)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    crate::export::save_file(path, &render_view_png_with_options(mesh, size, view, options)?)
 }
 
 fn nice_tick_step(target: f64) -> f64 {
@@ -6411,13 +6380,9 @@ fn draw_scale_overlay(
     }
 }
 
-/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) to a PNG file.
+/// Render one named view (see [`render_view_png_bytes`]) to a PNG file.
 pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) -> Result<(), String> {
-    let bytes = render_view_png_bytes(mesh, size, view)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    crate::export::save_file(path, &render_view_png_bytes(mesh, size, view)?)
 }
 
 struct IsoShadowProj {
@@ -7498,15 +7463,29 @@ pub(crate) fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     encode_png(&fb)
 }
 
+/// PNG signature and `IHDR` chunk: 8 bits per channel, not interlaced.
+fn write_png_header(out: &mut Vec<u8>, fb: &Framebuffer, has_alpha: bool) {
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let color_type = if has_alpha { 6 } else { 2 };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(fb.w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(fb.h as u32).to_be_bytes());
+    // Bit depth, colour type, then the only defined compression and filter methods.
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+    write_png_chunk(out, b"IHDR", &ihdr);
+}
+
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines SIMD PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
 #[inline(never)]
 fn encode_png(fb: &Framebuffer) -> Vec<u8> {
-    let (w, h) = (fb.w as u32, fb.h as u32);
-    let channels = if fb.alpha.is_empty() { 3 } else { 4 };
-    let row_len = fb.w * channels;
-    let stride = 1 + row_len;
-    let raw_len = (h as usize) * stride;
+    // Coverage is stored only for a frame with a transparent background.
+    let has_alpha = !fb.alpha.is_empty();
+    let channels = 3 + usize::from(has_alpha);
+    let row_len = channels * fb.w;
+    // Every row starts with its filter tag.
+    let stride = row_len + 1;
+    let raw_len = stride * fb.h;
     let row_distance = (stride <= 32768).then(|| fixed_distance(stride));
     let run_distance = fixed_distance(1);
 
@@ -7521,16 +7500,7 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
 
     // Write PNG signature + IHDR + IDAT header directly into the output buffer to avoid copying zlib.
     let mut bw = BitWriter::new(raw_len / 6 + 128);
-    bw.out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = if channels == 4 { 6 } else { 2 }; // RGBA or RGB
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
-    write_png_chunk(&mut bw.out, b"IHDR", &ihdr);
+    write_png_header(&mut bw.out, fb, has_alpha);
     let idat_len_pos = bw.out.len();
     bw.out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
     let zlib_start = bw.out.len();
@@ -7564,7 +7534,7 @@ fn encode_png(fb: &Framebuffer) -> Vec<u8> {
     let mut prev_clean = CleanPrev::None;
     const QUAD_DIV_RGBA: [u8; 8] = [196, 204, 218, 255, 60, 52, 38, 1];
 
-    for y in 0..(h as usize) {
+    for y in 0..fb.h {
         let span = if can_use_bounds { fb.row_dirty_span(y) } else { Some((0, fb.w)) };
 
         // Fast path A: completely clean scanline (no geometry/labels on this row).
@@ -8195,7 +8165,7 @@ fn emit_view_feature_callouts(
         return;
     }
     // Sort deterministically: largest diameter first, then (u, v).
-    aligned.sort_shared_by(|a, b| {
+    aligned.sort_by(|a, b| {
         b.diameter
             .total_cmp(&a.diameter)
             .then_with(|| a.u.total_cmp(&b.u))
@@ -8423,7 +8393,6 @@ pub fn render_blueprint_svg_string_with_options(
         ("ISOMETRIC 3/4", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), (600.0, 450.0, 580.0, 340.0), None),
     ];
 
-    let mut proj_uv: Vec<[f64; 2]> = vec![[0.0; 2]; mesh.verts.len()];
     let mut face_sign: Vec<u8> = if smooth_edges.is_empty() {
         Vec::new()
     } else {
@@ -8432,28 +8401,20 @@ pub fn render_blueprint_svg_string_with_options(
     let mut view_edges: Vec<(Vec3, Vec3)> = Vec::with_capacity(feature_edges.len() + 64);
 
     for (label, cam, (vx, vy, vw, vh), dims) in &views {
-        let mut u_min = f64::INFINITY;
-        let mut u_max = f64::NEG_INFINITY;
-        let mut v_min = f64::INFINITY;
-        let mut v_max = f64::NEG_INFINITY;
-        for (p, dst) in mesh.verts.iter().zip(&mut proj_uv) {
-            let u = p.dot(cam.right);
-            let v = p.dot(cam.up);
-            *dst = [u, v];
-            u_min = u_min.min(u);
-            u_max = u_max.max(u);
-            v_min = v_min.min(v);
-            v_max = v_max.max(v);
-        }
-        let u_mid = 0.5 * (u_min + u_max);
-        let v_mid = 0.5 * (v_min + v_max);
-        let u_span = (u_max - u_min).max(1e-4);
-        let v_span = (v_max - v_min).max(1e-4);
-        let avail_w = if dims.is_some() { vw - 120.0 } else { vw - 50.0 };
-        let avail_h = if dims.is_some() { vh - 105.0 } else { vh - 60.0 };
-        let scale = (avail_w.max(40.0) / u_span).min(avail_h.max(40.0) / v_span);
-        let cx = vx + if dims.is_some() { 0.46 * vw } else { 0.5 * vw };
-        let cy = vy + if dims.is_some() { 0.48 * vh } else { 0.52 * vh };
+        let (u_min, u_max, v_min, v_max, _, _) = project_view_bounds(&mesh.verts, cam);
+        let (u_mid, u_span) = mid_and_span(u_min, u_max);
+        let (v_mid, v_span) = mid_and_span(v_min, v_max);
+        // Clear space around the drawing: title and hole labels above, and on dimensioned panels
+        // the dimension lines and their text below and to the right.
+        let (left, right, top, bottom) = if dims.is_some() {
+            (36.0, 116.0, 64.0, 52.0)
+        } else {
+            (36.0, 36.0, 48.0, 24.0)
+        };
+        let (fit_w, fit_h) = (vw - left - right, vh - top - bottom);
+        let scale = (fit_w / u_span).min(fit_h / v_span);
+        let cx = vx + left + 0.5 * fit_w;
+        let cy = vy + top + 0.5 * fit_h;
 
         let _ = writeln!(
             svg,
@@ -8496,32 +8457,22 @@ pub fn render_blueprint_svg_string_with_options(
             }
         }
         let (visible_edges, hidden_edges) = clip_edges_hlr(mesh, cam, &view_edges);
+        let on_page = |p: Vec3| {
+            let (u, v) = (p.dot(cam.right), p.dot(cam.up));
+            (cx + (u - u_mid) * scale, cy - (v - v_mid) * scale)
+        };
         let emit_edge_list = |svg: &mut String, list: &[(Vec3, Vec3)]| {
-            for &(a, b) in list {
-                let x0 = cx + (a.dot(cam.right) - u_mid) * scale;
-                let y0 = cy - (a.dot(cam.up) - v_mid) * scale;
-                let x1 = cx + (b.dot(cam.right) - u_mid) * scale;
-                let y1 = cy - (b.dot(cam.up) - v_mid) * scale;
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let d2 = dx * dx + dy * dy;
-                let visible = if d2 > 0.090001 && d2.is_finite() {
-                    true
-                } else if d2 < 0.089999 {
-                    false
-                } else {
-                    dx.hypot(dy) > 0.3
-                };
-                if visible {
-                    svg.push_str(r#"<line x1=""#);
-                    crate::export::push_fixed2_str(svg, x0);
-                    svg.push_str(r#"" y1=""#);
-                    crate::export::push_fixed2_str(svg, y0);
-                    svg.push_str(r#"" x2=""#);
-                    crate::export::push_fixed2_str(svg, x1);
-                    svg.push_str(r#"" y2=""#);
-                    crate::export::push_fixed2_str(svg, y1);
-                    svg.push_str(r#""/>"#);
+            for &(from, to) in list {
+                let ((x1, y1), (x2, y2)) = (on_page(from), on_page(to));
+                // Lines too short to see are left out.
+                if (x2 - x1).hypot(y2 - y1) > 0.3 {
+                    for (label, value) in [("<line x1", x1), (" y1", y1), (" x2", x2), (" y2", y2)] {
+                        svg.push_str(label);
+                        svg.push_str("=\"");
+                        crate::export::push_fixed2_str(svg, value);
+                        svg.push('"');
+                    }
+                    svg.push_str("/>");
                 }
             }
         };
@@ -8629,19 +8580,9 @@ fn clip_edges_hlr(
         return (edges.to_vec(), Vec::new());
     }
     let mut proj_v: Vec<[f64; 3]> = Vec::with_capacity(mesh.verts.len());
-    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut d_min, mut d_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
     for &p in &mesh.verts {
-        let u = p.dot(cam.right);
-        let v = p.dot(cam.up);
-        let d = p.dot(cam.fwd);
-        u_min = u_min.min(u);
-        u_max = u_max.max(u);
-        v_min = v_min.min(v);
-        v_max = v_max.max(v);
-        d_min = d_min.min(d);
-        d_max = d_max.max(d);
+        let (u, v, d) = (p.dot(cam.right), p.dot(cam.up), p.dot(cam.fwd));
         proj_v.push([u, v, d]);
     }
     let u_span = (u_max - u_min).max(1e-6);
@@ -8928,10 +8869,7 @@ pub fn write_blueprint_svg_with_options(
     opts: &BlueprintOptions,
 ) -> Result<(), String> {
     let svg = render_blueprint_svg_string_with_options(mesh, title, unit, opts)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut bw = BufWriter::new(f);
-    bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
-    bw.flush().map_err(|e| e.to_string())
+    crate::export::save_file(path, svg.as_bytes())
 }
 
 /// Export a crisp vector A4-landscape PDF 1.4 technical blueprint (#338), reusing the exact
@@ -8955,10 +8893,7 @@ pub fn write_blueprint_pdf_with_options(
     opts: &BlueprintOptions,
 ) -> Result<(), String> {
     let pdf = render_blueprint_pdf_bytes_with_options(mesh, title, unit, opts)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut bw = BufWriter::new(f);
-    bw.write_all(&pdf).map_err(|e| e.to_string())?;
-    bw.flush().map_err(|e| e.to_string())
+    crate::export::save_file(path, &pdf)
 }
 
 fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
@@ -9179,6 +9114,19 @@ fn svg_blueprint_to_pdf_bytes(svg: &str) -> Vec<u8> {
 mod camera_tests {
     use super::*;
     use crate::primitives::make_box;
+
+    #[test]
+    fn label_characters_are_all_distinct() {
+        let mut seen = std::collections::BTreeMap::new();
+        for ch in b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.:/ ".iter().copied() {
+            let pixels: Vec<(i32, i32)> = Framebuffer::label_pixels(ch).collect();
+            assert!(pixels.iter().all(|&(col, row)| col < 3 && row < 5));
+            assert!(ch == b' ' || !pixels.is_empty());
+            if let Some(twin) = seen.insert(pixels, ch) {
+                panic!("'{}' looks like '{}'", ch as char, twin as char);
+            }
+        }
+    }
 
     #[test]
     fn png_preserves_filter_matches_and_short_zero_run_tails() {
@@ -9492,7 +9440,7 @@ mod camera_tests {
         // The swapped sheet still renders a valid PNG.
         let plate = make_box(10.0, 10.0, 0.1, 1);
         let png = render_quad_png_bytes(&plate, 256).unwrap();
-        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(png.len() > 1500, "quad png too small ({} bytes)", png.len());
     }
 

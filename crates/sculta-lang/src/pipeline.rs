@@ -10,7 +10,7 @@
 use crate::pipe_expr;
 use sculta_core::boolean::BoolOp;
 use sculta_core::math::{Aabb, Vec3};
-use sculta_core::op_cache::{OpKey, OpKeyBuilder};
+use sculta_core::op_cache::OpKeyBuilder;
 use sculta_core::selector::{EdgeSelector, FaceSelector};
 use sculta_core::{PolyMesh, Scene};
 use std::collections::HashMap;
@@ -55,18 +55,10 @@ impl KwArgs {
     fn values(&self) -> impl Iterator<Item = &Val> {
         self.0.iter().map(|(_, v)| v)
     }
-}
-
-/// Lookup of a named argument that has aliases.
-trait NamedArgs {
-    /// Value of the first of `names` that the call passed.
-    fn get_any(&self, names: &[&str]) -> Option<&Val>;
-}
-
-impl NamedArgs for KwArgs {
-    #[inline]
+    /// The value of the first of `names` that the call supplied. The order of `names` decides,
+    /// not the order in the script.
     fn get_any(&self, names: &[&str]) -> Option<&Val> {
-        names.iter().find_map(|&name| self.get(name))
+        names.iter().find_map(|name| self.get(name))
     }
 }
 
@@ -144,6 +136,43 @@ impl Tok {
     }
 }
 
+/// Whether a statement's tokens begin with a loop header, `for NAME in`.
+fn starts_for_header(stmt: &[(Tok, usize)]) -> bool {
+    matches!(stmt, [(Tok::Ident(kw), _), (Tok::Ident(_), _), (Tok::Ident(op), _), ..] if kw == "for" && op == "in")
+}
+
+/// The operator or separator that `rest` begins with, and its length in bytes. Brackets, `:` and
+/// `;` depend on the nesting depth and are not included.
+fn operator_at(rest: &[u8]) -> Option<(Tok, usize)> {
+    let two = match rest {
+        [b'=', b'=', ..] => Some(Tok::EqEq),
+        [b'!', b'=', ..] => Some(Tok::BangEq),
+        [b'<', b'=', ..] => Some(Tok::Le),
+        [b'>', b'=', ..] => Some(Tok::Ge),
+        [b'-', b'>', ..] => Some(Tok::Arrow),
+        [b'*', b'*', ..] => Some(Tok::StarStar),
+        [b'/', b'/', ..] => Some(Tok::SlashSlash),
+        _ => None,
+    };
+    if let Some(tok) = two {
+        return Some((tok, 2));
+    }
+    let one = match rest.first()? {
+        b'=' => Tok::Eq,
+        b'<' => Tok::Lt,
+        b'>' => Tok::Gt,
+        b'|' => Tok::Pipe,
+        b'+' => Tok::Plus,
+        b'-' => Tok::Minus,
+        b'*' => Tok::Star,
+        b'/' => Tok::Slash,
+        b'%' => Tok::Percent,
+        b',' => Tok::Comma,
+        _ => return None,
+    };
+    Some((one, 1))
+}
+
 fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -209,6 +238,16 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             continue;
         }
+        if let Some((tok, width)) = operator_at(&bytes[i..]) {
+            // `//` cannot begin a statement, so there it is a C-style comment.
+            let begins_statement = depth == 0 && matches!(out.last(), None | Some((Tok::Newline, _)));
+            if begins_statement && tok == Tok::SlashSlash {
+                return Err(pipe_expr::slash_comment_error(line));
+            }
+            out.push((tok, line));
+            i += width;
+            continue;
+        }
         match b {
             b'(' => {
                 depth += 1;
@@ -230,116 +269,37 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 out.push((Tok::RBracket, line));
                 i += 1;
             }
-            b',' => {
-                out.push((Tok::Comma, line));
-                i += 1;
-            }
             b':' if depth > 0 => {
                 out.push((Tok::Colon, line));
                 i += 1;
             }
-            b'=' => {
-                if i + 1 < len && bytes[i + 1] == b'=' {
-                    out.push((Tok::EqEq, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Eq, line));
-                    i += 1;
-                }
-            }
             b'!' => {
-                if i + 1 < len && bytes[i + 1] == b'=' {
-                    out.push((Tok::BangEq, line));
-                    i += 2;
-                } else {
-                    return Err(format!(
-                        "line {line}: unexpected character '!' (use 'not' for negation or '!=' for inequality)"
-                    ));
-                }
+                return Err(format!(
+                    "line {line}: unexpected character '!' (use 'not' for negation or '!=' for inequality)"
+                ));
             }
             b'&' => {
                 return Err(format!(
                     "line {line}: unexpected character '&' (use 'and' for logical AND)"
                 ));
             }
-            b'<' => {
-                if i + 1 < len && bytes[i + 1] == b'=' {
-                    out.push((Tok::Le, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Lt, line));
-                    i += 1;
-                }
-            }
-            b'>' => {
-                if i + 1 < len && bytes[i + 1] == b'=' {
-                    out.push((Tok::Ge, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Gt, line));
-                    i += 1;
-                }
-            }
-            b'|' => {
-                out.push((Tok::Pipe, line));
-                i += 1;
-            }
-            b'+' => {
-                out.push((Tok::Plus, line));
-                i += 1;
-            }
-            b'-' => {
-                if i + 1 < len && bytes[i + 1] == b'>' {
-                    out.push((Tok::Arrow, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Minus, line));
-                    i += 1;
-                }
-            }
-            b'*' => {
-                if i + 1 < len && bytes[i + 1] == b'*' {
-                    out.push((Tok::StarStar, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Star, line));
-                    i += 1;
-                }
-            }
-            b'/' => {
-                if i + 1 < len && bytes[i + 1] == b'/' {
-                    if depth == 0 && matches!(out.last(), None | Some((Tok::Newline, _))) {
-                        return Err(pipe_expr::line_comment_error(line));
-                    }
-                    out.push((Tok::SlashSlash, line));
-                    i += 2;
-                } else {
-                    out.push((Tok::Slash, line));
-                    i += 1;
-                }
-            }
-            b'%' => {
-                out.push((Tok::Percent, line));
-                i += 1;
-            }
             b':' if depth == 0 => {
-                let start = out
-                    .iter()
-                    .rposition(|(t, _)| matches!(t, Tok::Newline))
-                    .map_or(0, |p| p + 1);
-                if matches!(
-                    out.get(start..start + 3),
-                    Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
-                        if f == "for" && inkw == "in"
-                ) {
-                    return Err(pipe_expr::statement_for_error(line));
-                }
-                if matches!(out.get(start), Some((Tok::Ident(kw), _)) if kw == "if")
-                    && !matches!(out.get(start + 1), Some((Tok::Eq, _)))
-                {
-                    return Err(pipe_expr::statement_if_error(line));
-                }
-                return Err(format!("line {line}: unexpected character ':'"));
+                // Only a loop or `if` header puts a colon here. Look at how the statement began.
+                let statement = out
+                    .rsplit(|(tok, _)| matches!(tok, Tok::Newline))
+                    .next()
+                    .unwrap_or_default();
+                return Err(match statement {
+                    [(_, first_line), ..] if starts_for_header(statement) => {
+                        pipe_expr::statement_for_error(*first_line)
+                    }
+                    [(Tok::Ident(word), _), rest @ ..]
+                        if word == "if" && !matches!(rest, [(Tok::Eq, _), ..]) =>
+                    {
+                        pipe_expr::statement_if_error(line)
+                    }
+                    _ => format!("line {line}: unexpected character ':'"),
+                });
             }
             b';' => {
                 out.push((Tok::Newline, line));
@@ -347,7 +307,8 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             b'"' | b'\'' => {
                 let q = b;
-                let start_line = line;
+                // The token and an unterminated-string error belong to the line of the opening quote.
+                let open_line = line;
                 i += 1;
                 let str_start = i;
                 while i < len && bytes[i] != q {
@@ -357,11 +318,11 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                     i += 1;
                 }
                 if i >= len {
-                    return Err(format!("line {start_line}: unterminated string literal"));
+                    return Err(format!("line {open_line}: unterminated string literal"));
                 }
                 let s = src[str_start..i].to_string();
                 i += 1;
-                out.push((Tok::Str(s), start_line));
+                out.push((Tok::Str(s), open_line));
             }
             b'0'..=b'9' => {
                 let start = i;
@@ -479,41 +440,39 @@ pub(crate) enum Val {
 }
 
 impl Val {
-    fn hash_content(&self, key: &mut OpKeyBuilder) {
+    /// Describe this argument to an operation key: a word for its kind, then its content. A `Num3`
+    /// is written exactly like the list of three numbers it stands for.
+    fn describe_to(&self, key: &mut OpKeyBuilder) {
+        const NUMBER: u64 = 1;
+        let list = |len: usize| 5 | ((len as u64) << 8);
+        key.word(match self {
+            Val::Num(_) => NUMBER,
+            Val::Bool(b) => 2 | (u64::from(*b) << 8),
+            Val::Str(_) => 3,
+            Val::BareAxis(_) => 4,
+            Val::Num3(xyz) => list(xyz.len()),
+            Val::List(items) => list(items.len()),
+            Val::Mesh(_) => 6,
+            Val::Lambda(_) => 7,
+        });
         match self {
-            Val::Num(n) => {
-                key.word(1);
-                key.word(n.to_bits());
-            }
-            Val::Num3([a, b, c]) => {
-                key.word(5 | (3u64 << 8));
-                for n in [a, b, c] {
-                    key.word(1);
+            Val::Bool(_) => {}
+            Val::Num(n) => key.word(n.to_bits()),
+            Val::Num3(xyz) => {
+                for n in xyz {
+                    key.word(NUMBER);
                     key.word(n.to_bits());
                 }
             }
-            Val::Bool(b) => key.word(2 | u64::from(*b) << 8),
-            Val::Str(s) => {
-                key.word(3);
-                key.text(s);
-            }
-            Val::BareAxis(s) => {
-                key.word(4);
-                key.text(s);
-            }
+            Val::Str(text) | Val::BareAxis(text) => key.text(text),
             Val::List(items) => {
-                key.word(5 | (items.len() as u64) << 8);
-                items.iter().for_each(|v| v.hash_content(key));
+                for item in items {
+                    item.describe_to(key);
+                }
             }
-            Val::Mesh(m) => {
-                key.word(6);
-                key.mesh(m);
-            }
-            Val::Lambda(l) => {
-                key.word(7);
-                key.word(l.body_start as u64);
-                key.word(l.body_end as u64);
-            }
+            Val::Mesh(mesh) => key.mesh(mesh),
+            // A closure has no content that identifies it across scripts.
+            Val::Lambda(_) => key.reject(),
         }
     }
 
@@ -663,12 +622,32 @@ impl Val {
             _ => Err(format!("{ctx}: expected mesh")),
         }
     }
+    /// How many items a list has, or characters a string.
+    fn item_count(&self) -> Option<usize> {
+        match self {
+            Val::Num3(xyz) => Some(xyz.len()),
+            Val::List(items) => Some(items.len()),
+            Val::Str(text) | Val::BareAxis(text) => Some(text.chars().count()),
+            Val::Num(_) | Val::Bool(_) | Val::Mesh(_) | Val::Lambda(_) => None,
+        }
+    }
+    /// A mesh, or a list with a mesh at any depth.
     fn contains_mesh(&self) -> bool {
         match self {
             Val::Mesh(_) => true,
             Val::List(items) => items.iter().any(Self::contains_mesh),
             _ => false,
         }
+    }
+}
+
+/// The argument of `len` and `sum`, given by position or by either keyword.
+fn only_list_arg<'a>(pos: &'a [Val], kw: &'a KwArgs, ctx: &str) -> Result<&'a Val, String> {
+    let mut given = pos.iter().chain(kw.values());
+    let xs = given.next().ok_or_else(|| format!("{ctx}: missing argument 'xs'"))?;
+    match given.next() {
+        None => Ok(xs),
+        Some(_) => Err(format!("{ctx}: multiple values for argument 'xs'")),
     }
 }
 
@@ -706,23 +685,22 @@ const MAX_LAMBDA_EVALS: usize = 262_144;
 
 /// Count-like arguments must be whole non-negative integers.
 fn whole_count_named(v: f64, param: &str, ctx: &str) -> Result<usize, String> {
-    if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 1.0e9 {
-        Ok(v as usize)
-    } else {
-        Err(format!("{ctx}: {param} must be whole numbers >= 0 (got {v})"))
+    if v.fract() != 0.0 || !(0.0..=1e9).contains(&v) {
+        return Err(format!("{ctx}: {param} must be whole numbers >= 0 and at most 1e9 (got {v})"));
     }
+    Ok(v as usize)
 }
 
-/// Count-like arguments (segs, levels, n, degree) must be whole non-negative integers.
+/// [`whole_count_named`] for the usual counts.
 fn whole_count(v: f64, ctx: &str) -> Result<usize, String> {
-    whole_count_named(v, "count arguments (segs, levels, n, degree)", ctx)
+    whole_count_named(v, "counts such as segs, levels, n and degree", ctx)
 }
 
 /// Both dialects validate the level before casting it to an integer.
 pub(crate) fn make_icosphere(r: f64, level: f64, op_id: u32, ctx: &str) -> Result<PolyMesh, String> {
     use sculta_core::primitives::{icosphere_face_count, MAX_ICOSPHERE_SUBDIV as MAX};
     if !r.is_finite() || r <= 1e-9 {
-        return Err(format!("{ctx}: icosphere requires positive radius (r={r})"));
+        return Err(format!("{ctx}: icosphere requires a positive radius (r={r})"));
     }
     let subdiv = whole_count_named(level, "icosphere subdivision levels", ctx)?;
     if subdiv > MAX {
@@ -830,6 +808,19 @@ fn shear_dir(v: Option<&Val>, axis: char, ctx: &str) -> Result<(char, f64), Stri
     ))
 }
 
+type BinaryFn = fn(f64, f64) -> Option<f64>;
+
+/// The operators that bind like `*`: what each computes (`None` for a zero divisor) and its sign.
+fn product_operator(tok: &Tok) -> Option<(BinaryFn, &'static str)> {
+    match tok {
+        Tok::Star => Some((|a, b| Some(a * b), "*")),
+        Tok::Slash => Some((|a, b| Some(a / b), "/")),
+        Tok::SlashSlash => Some((|a, b| Some(pipe_expr::floored_div_rem(a, b)?.0), "//")),
+        Tok::Percent => Some((|a, b| Some(pipe_expr::floored_div_rem(a, b)?.1), "%")),
+        _ => None,
+    }
+}
+
 /// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
 fn finite_result(v: f64, ctx: &str) -> Result<Val, String> {
     Ok(Val::Num(pipe_expr::no_negative_zero(check_finite(v, ctx)?)))
@@ -859,10 +850,8 @@ fn rand_arg(v: f64, arg: &str, ctx: &str) -> Result<f64, String> {
 /// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no generator state,
 /// so the same arguments give the same number on every run and platform, whatever the call order.
 fn seeded_rand(i: f64, seed: f64) -> f64 {
-    let h = mix64(
-        pipe_expr::no_negative_zero(i).to_bits()
-            ^ mix64(pipe_expr::no_negative_zero(seed).to_bits()),
-    );
+    let bits = |v: f64| pipe_expr::no_negative_zero(v).to_bits();
+    let h = mix64(bits(i) ^ mix64(bits(seed)));
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
@@ -956,22 +945,19 @@ fn warn_if_clamped(
     }
 }
 
-fn warn_if_clamped_f64(
-    scene: &mut Scene,
-    op: &str,
-    param: &str,
-    requested: f64,
-    lo: f64,
-    hi: f64,
-) {
-    if requested.is_finite() && (requested < lo || requested > hi) {
-        let clamped = requested.clamp(lo, hi);
-        scene.push_warning(format!(
-            "{op}: {param}={requested} clamped to {clamped} (supported range {lo}..={hi})"
-        ));
+/// `v` as written in a warning: a lone number bare, several as a tuple.
+fn show_values(values: &[f32]) -> String {
+    match values {
+        [one] => one.to_string(),
+        many => {
+            let shown: Vec<String> = many.iter().map(f32::to_string).collect();
+            format!("({})", shown.join(", "))
+        }
     }
 }
 
+/// Report that `values` are about to be limited to `lo..=hi`. The caller does the limiting.
+/// `hi` may be infinite; `hint` may be empty.
 fn warn_if_outside_range(
     scene: &mut Scene,
     ctx: &str,
@@ -981,34 +967,35 @@ fn warn_if_outside_range(
     hi: f32,
     hint: &str,
 ) {
-    if values.iter().all(|&v| v >= lo && v <= hi) {
+    if !values.iter().any(|v| *v < lo || *v > hi) {
         return;
     }
-    let show = |vs: &[f32]| vs.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(", ");
-    let clamped: Vec<f32> = values.iter().map(|&v| v.clamp(lo, hi)).collect();
-    let (requested, clamped_str) = if values.len() == 1 {
-        (show(values), show(&clamped))
+    let used: Vec<f32> = values.iter().map(|v| v.clamp(lo, hi)).collect();
+    let limits = if hi.is_finite() {
+        format!("allowed: {lo} to {hi}")
     } else {
-        (format!("({})", show(values)), format!("({})", show(&clamped)))
+        format!("allowed: {lo} or more")
     };
-    let range_desc = if hi.is_infinite() {
-        format!("must be >= {lo}")
-    } else {
-        format!("supported range {lo}..{hi}")
-    };
-    scene.push_warning(format!(
-        "{ctx}: {param}={requested} clamped to {clamped_str} ({range_desc}{hint})"
-    ));
+    let mut text = format!(
+        "{ctx}: {param}={} clamped to {} ({limits})",
+        show_values(values),
+        show_values(&used)
+    );
+    if !hint.is_empty() {
+        text.push_str("; ");
+        text.push_str(hint);
+    }
+    scene.push_warning(text);
 }
 
+/// [`warn_if_outside_range`] for 0 to 1, with advice for the usual causes of a value above 1.
 fn warn_if_outside_unit(scene: &mut Scene, ctx: &str, param: &str, values: &[f32]) {
+    let too_big = values.iter().any(|v| *v > 1.0);
     let hint = match param {
-        "color" | "low" | "high" | "shadow" if values.iter().any(|&v| v > 1.0) => {
-            "; divide 0-255 values by 255"
+        "color" | "low" | "high" | "shadow" if too_big => {
+            "divide values on a 0-255 scale by 255"
         }
-        "emissive" if values.iter().any(|&v| v > 1.0) => {
-            "; use emissive_strength= for a brighter glow"
-        }
+        "emissive" if too_big => "for a brighter glow raise emissive_strength",
         _ => "",
     };
     warn_if_outside_range(scene, ctx, param, values, 0.0, 1.0, hint);
@@ -1021,7 +1008,14 @@ fn warn_if_nothing_painted(scene: &mut Scene, ctx: &str, faces: Option<&str>, pa
     }
 }
 
-/// Maximum number of positional arguments each function accepts.
+/// [`warn_if_outside_unit`] for a color named `param`, with its alpha reported separately.
+fn warn_if_rgba_outside_unit(scene: &mut Scene, ctx: &str, param: &str, rgba: &[f32; 4]) {
+    let (rgb, alpha) = rgba.split_at(3);
+    warn_if_outside_unit(scene, ctx, param, rgb);
+    warn_if_outside_unit(scene, ctx, "alpha", alpha);
+}
+
+/// Maximum number of positional arguments each function accepts; `None` when it has no limit here.
 fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
@@ -1035,6 +1029,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "hypot" => 2,
         "len" | "sum" => 1,
         "range" => 3,
+        "undo" => 0,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "spline" | "curve" => 3,
@@ -1056,26 +1051,18 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "repair" => 4,
         "features" | "facts" => 1,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" | "chord_tol" => 1,
-        "undo" => 0,
-        "box" => 3,
-        "cyl" | "cylinder" | "prism" => 4,
-        "cone" | "frustum" => 4,
-        "sphere" => 2,
+        "box" | "torus" | "tube" | "extrude2d" => 3,
+        "cyl" | "cylinder" | "prism" | "cone" | "frustum" => 4,
+        "sphere" | "icosphere" => 2,
         "ellipsoid" => 5,
         "capsule" => 4,
-        "icosphere" => 2,
-        "torus" => 3,
-        "revolve" => 2,
+        "revolve" | "sweep" => 2,
         "arc_tube" => 7,
-        "tube" => 3,
-        "extrude2d" => 3,
-        "pipe" | "hollow_cyl" => 5,
+        "pipe" | "hollow_cyl" | "thread" | "helix" => 5,
         "loft" => 3,
         "sheet" => 3,
         "nurbs_surface" => 7,
         "facets" => 3,
-        "thread" | "helix" => 5,
-        "sweep" => 2,
         "text3d" | "text" => 4,
         "gear" => 7,
         "bevel_gear" => 6,
@@ -1103,7 +1090,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
     })
 }
 
-/// Most positional arguments each pipeline op reads (not counting the piped mesh).
+/// Maximum number of positional arguments each pipeline op accepts, not counting the piped mesh.
 fn max_pipe_positional(op_name: &str) -> Option<usize> {
     Some(match op_name {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => 1,
@@ -1125,9 +1112,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "color" => 4,
         "align_z0" => 1,
         "align" => 3,
-        "on" | "place_on" => 2,
+        "on" | "place_on" | "mirror" => 2,
         "mat" | "material" => 5,
-        "mirror" => 2,
         "pattern_linear" | "array" | "pattern_radial" | "radial" => 3,
         "decimate" | "lod" | "remesh" | "group" => 1,
         "flat" => 0,
@@ -1145,18 +1131,18 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
     })
 }
 
+/// Reject more than `max` positional arguments; the message lists the keywords, if any.
 fn check_positional_count(
     n: usize,
     max: Option<usize>,
     allowed_kw: Option<&[&str]>,
     ctx: &str,
 ) -> Result<(), String> {
-    let Some(max) = max else { return Ok(()) };
-    if n <= max {
+    let Some(max) = max.filter(|&m| n > m) else {
         return Ok(());
-    }
+    };
     let kws = match allowed_kw {
-        Some(k) if !k.is_empty() => format!("; keywords: {}", k.join(", ")),
+        Some(names) if !names.is_empty() => format!("; keywords: {}", names.join(", ")),
         _ => String::new(),
     };
     Err(format!(
@@ -1189,7 +1175,8 @@ fn check_positional_slots(
     }
 }
 
-const CALL_NAMES: &[&str] = &[
+/// Every function that can be called by name.
+static CALL_NAMES: &[&str] = &[
     "box",
     "cyl",
     "cylinder",
@@ -1294,7 +1281,8 @@ const CALL_NAMES: &[&str] = &[
     "sum",
 ];
 
-const PIPE_OP_NAMES: &[&str] = &[
+/// Every op that can follow `|`.
+static PIPE_OP_NAMES: &[&str] = &[
     "add",
     "union",
     "cut",
@@ -1376,7 +1364,8 @@ const LEAN_TRANSFORM_HINT: &str = " (use rot(rx, ry, rz) to tilt rigidly, or | d
 /// Deform modes called directly as functions or pipe ops (`bend` -> `bevel` without a hint).
 const DEFORM_MODE_NAMES: &[&str] = &["bend", "twist", "taper"];
 
-/// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
+/// What to add to an unknown-name error: a suggestion where there is one, then every accepted name.
+/// `repair` reads the text after `did you mean '` and cuts the list at `; accepted: `.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     // Meaning beats spelling: `cube` is one edit from `tube`, but it means `box`.
     match crate::repair::synonym(name) {
@@ -1392,11 +1381,14 @@ fn unknown_name_hint(name: &str, known: &[&str]) -> String {
     } else if DEFORM_MODE_NAMES.contains(&lower.as_str()) {
         format!(" (use | deform(\"{lower}\", axis=z, ...); run inspect(topic=\"deform\") for options)")
     } else {
-        let best = known.iter().map(|k| (edit_distance(&lower, k), *k)).min();
-        match best {
-            Some((d, k)) if d <= 2.max(name.len() / 3) => format!(" (did you mean '{k}'?)"),
-            _ => String::new(),
-        }
+        // Ties go to the alphabetically first name.
+        known
+            .iter()
+            .map(|&k| (edit_distance(&lower, k), k))
+            .min()
+            .filter(|&(distance, _)| distance <= (name.len() / 3).max(2))
+            .map(|(_, k)| format!(" (did you mean '{k}'?)"))
+            .unwrap_or_default()
     };
     format!("{suggestion}; accepted: {}", known.join(", "))
 }
@@ -2008,6 +2000,34 @@ fn is_smooth_boolean_op(name: &str) -> bool {
     )
 }
 
+/// The pipe operations besides booleans that cost much more than describing their inputs.
+const COSTLY_OPS: [&str; 16] = [
+    "bevel", "bisect", "decimate", "deform", "extrude", "imprint", "inset", "lod", "remesh",
+    "repair", "shell", "solidify", "subdiv", "subsurf", "unwrap", "uv",
+];
+
+/// Whether the result of this pipe operation is worth remembering, and its arguments identify it.
+/// A function argument does not: it can read variables that the key would miss.
+fn is_remembered_call(op_name: &str, pos: &[Val], kw: &KwArgs) -> bool {
+    let costly = COSTLY_OPS.contains(&op_name) || is_boolean_op(op_name) || is_smooth_boolean_op(op_name);
+    let is_function = |v: &Val| matches!(v, Val::Lambda(_));
+    costly && !kw.contains_key("fn") && !pos.iter().any(is_function) && !kw.values().any(is_function)
+}
+
+/// Describe the arguments of a call to an operation key. Keyword order does not matter.
+fn describe_args(key: &mut OpKeyBuilder, pos: &[Val], kw: &KwArgs) {
+    key.word(pos.len() as u64);
+    for value in pos {
+        value.describe_to(key);
+    }
+    let mut named: Vec<&(String, Val)> = kw.0.iter().collect();
+    named.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, value) in named {
+        key.text(name);
+        value.describe_to(key);
+    }
+}
+
 #[inline]
 fn is_sketch_pipe_op(name: &str) -> bool {
     matches!(
@@ -2364,11 +2384,7 @@ impl<'a> Parser<'a> {
         {
             return self.parse_assert_stmt();
         }
-        if matches!(
-            self.toks.get(self.pos..self.pos + 3),
-            Some([(Tok::Ident(f), _), (Tok::Ident(_), _), (Tok::Ident(inkw), _)])
-                if f == "for" && inkw == "in"
-        ) {
+        if starts_for_header(&self.toks[self.pos..]) {
             return Err(pipe_expr::statement_for_error(stmt_line));
         }
         if matches!(self.peek(), Tok::Ident(s) if s == "if")
@@ -2442,11 +2458,11 @@ impl<'a> Parser<'a> {
                                 })?;
                             }
                         }
-                        crate::bare_expr::mark_provenance(
+                        crate::bare_expr::mark_operands(
                             self.scene,
                             &name,
-                            std::mem::take(&mut self.consumed_reads),
-                            std::mem::take(&mut self.refined_reads),
+                            &mut self.consumed_reads,
+                            &mut self.refined_reads,
                         );
                         // Scene already holds the winding-corrected `Arc<PolyMesh>`; only drop any
                         // stale non-mesh binding in `self.vars` so reads fall through to `scene`.
@@ -2469,15 +2485,18 @@ impl<'a> Parser<'a> {
                     }
                     Val::Num(n)
                 }
-                Val::List(items) if !name.starts_with('_') && items.iter().any(Val::contains_mesh) => {
-                    let existing = if self.scene.get_part(&name).is_ok() {
-                        format!("; the earlier part '{name}' is still in the scene and will be exported")
-                    } else {
-                        String::new()
-                    };
-                    self.scene.push_warning(format!(
-                        "line {stmt_line}: '{name}' holds a list of meshes, which is not a scene part and is not exported; use '{name} = union([...])' for one part, or name it '_{name}' if it is a helper{existing}"
-                    ));
+                Val::List(items) => {
+                    if !name.starts_with('_') && items.iter().any(Val::contains_mesh) {
+                        let mut text = format!(
+                            "line {stmt_line}: '{name}' holds a list of meshes; a list is not a part and is not exported. Combine it into one part with {name} = union([...]), or call it _{name} if it is only a helper."
+                        );
+                        if self.scene.get_part(&name).is_ok() {
+                            text.push_str(&format!(
+                                " The earlier part '{name}' is still in the scene and will be exported."
+                            ));
+                        }
+                        self.scene.push_warning(text);
+                    }
                     Val::List(items)
                 }
                 other => other,
@@ -2511,11 +2530,11 @@ impl<'a> Parser<'a> {
                     let ctx = format!("line {stmt_line}");
                     self.map_scene_err(&ctx, e)
                 })?;
-                crate::bare_expr::mark_provenance(
+                crate::bare_expr::mark_operands(
                     self.scene,
                     "result",
-                    std::mem::take(&mut self.consumed_reads),
-                    std::mem::take(&mut self.refined_reads),
+                    &mut self.consumed_reads,
+                    &mut self.refined_reads,
                 );
             }
             Val::Mesh(_) => {
@@ -2537,6 +2556,7 @@ impl<'a> Parser<'a> {
                     "line {stmt_line}: standalone mesh list would be discarded. Assign it to a variable or combine it with 'part = union([...])'."
                 ));
             }
+            // Numbers, bools, strings and other lists carry no geometry.
             _ => {}
         }
         Ok(())
@@ -3061,10 +3081,11 @@ impl<'a> Parser<'a> {
                     Val::Mesh(m) => m,
                     other => self.mesh_or_union(other, &format!("line {line}: pipe into '{op_name}'"))?,
                 };
+                // `[a, b] | union()`: joining the list was the whole operation.
                 if was_list
+                    && matches!(op_name.as_str(), "add" | "union")
                     && pos_args.is_empty()
                     && kw_args.is_empty()
-                    && matches!(op_name.as_str(), "add" | "union")
                 {
                     first_pipe = false;
                     pipe_certs = None;
@@ -3175,17 +3196,17 @@ impl<'a> Parser<'a> {
                 lhs = Val::Str(text);
                 continue;
             }
-            lhs = match (op, lhs, rhs) {
+            lhs = match (&op, lhs, rhs) {
                 (Tok::Plus, Val::List(xs), Val::List(ys)) => {
-                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
                 }
                 (Tok::Plus, Val::Num3([a, b, c]), Val::List(ys)) => {
                     let xs = vec![Val::Num(a), Val::Num(b), Val::Num(c)];
-                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
                 }
                 (Tok::Plus, Val::List(xs), Val::Num3([a, b, c])) => {
                     let ys = vec![Val::Num(a), Val::Num(b), Val::Num(c)];
-                    Val::List(pipe_expr::concat_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?)
+                    pipe_expr::join_lists(xs, ys, MAX_BATCH_POINTS, &ctx)?
                 }
                 (Tok::Plus, Val::Num3([a, b, c]), Val::Num3([d, e, f])) => {
                     Val::List(vec![Val::Num(a), Val::Num(b), Val::Num(c), Val::Num(d), Val::Num(e), Val::Num(f)])
@@ -3194,11 +3215,9 @@ impl<'a> Parser<'a> {
                 | (Tok::Plus, _, Val::List(_) | Val::Num3(_)) => {
                     return Err(format!("{ctx}: '+' requires two numbers or two lists"));
                 }
-                (op, l, r) => {
-                    let a = l.as_num(&ctx)?;
-                    let b = r.as_num(&ctx)?;
-                    let v = if op == Tok::Plus { a + b } else { a - b };
-                    Val::Num(check_finite(v, &ctx)?)
+                (op, a, b) => {
+                    let (a, b) = (a.as_num(&ctx)?, b.as_num(&ctx)?);
+                    Val::Num(check_finite(if *op == Tok::Plus { a + b } else { a - b }, &ctx)?)
                 }
             };
         }
@@ -3207,40 +3226,26 @@ impl<'a> Parser<'a> {
 
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
-        while matches!(
-            self.peek(),
-            Tok::Star | Tok::Slash | Tok::SlashSlash | Tok::Percent
-        ) {
+        while let Some((apply, sign)) = product_operator(self.peek()) {
             self.last_fresh_certs = None;
             let line = self.line();
-            let op = self.bump();
+            self.bump();
             let rhs = self.parse_unary()?;
-            if let (Val::Num(a), Val::Num(b)) = (&lhs, &rhs) {
-                let r = match op {
-                    Tok::Star => Some(a * b),
-                    Tok::Slash => Some(a / b),
-                    Tok::SlashSlash => pipe_expr::floored_div(*a, *b),
-                    _ => pipe_expr::floored_rem(*a, *b),
-                };
-                if let Some(v) = r {
-                    if v.is_finite() {
-                        lhs = Val::Num(v);
-                        continue;
-                    }
-                }
-            }
-            let ctx = format!("line {line}: arithmetic");
-            let a = lhs.as_num(&ctx)?;
-            let b = rhs.as_num(&ctx)?;
-            let r = match op {
-                Tok::Star => a * b,
-                Tok::Slash => a / b,
-                Tok::SlashSlash => {
-                    pipe_expr::floored_div(a, b).ok_or_else(|| format!("{ctx}: '//' by zero"))?
-                }
-                _ => pipe_expr::floored_rem(a, b).ok_or_else(|| format!("{ctx}: '%' by zero"))?,
+            let product = match (&lhs, &rhs) {
+                (Val::Num(a), Val::Num(b)) => apply(*a, *b).filter(|v| v.is_finite()),
+                _ => None,
             };
-            lhs = Val::Num(check_finite(r, &ctx)?);
+            // Anything else is an error. Only then is the text that says where worth building.
+            let product = match product {
+                Some(v) => v,
+                None => {
+                    let ctx = format!("line {line}: arithmetic");
+                    let (a, b) = (lhs.as_num(&ctx)?, rhs.as_num(&ctx)?);
+                    let v = apply(a, b).ok_or_else(|| format!("{ctx}: '{sign}' by zero"))?;
+                    check_finite(v, &ctx)?
+                }
+            };
+            lhs = Val::Num(product);
         }
         Ok(lhs)
     }
@@ -3641,7 +3646,15 @@ impl<'a> Parser<'a> {
         while matches!(self.peek(), Tok::Ident(s) if s == "for") {
             self.enter()?;
             self.advance(); // 'for'
-            let (var_names, unpack) = self.parse_comp_targets(&ctx)?;
+            let (var_names, unpack) = match self.parse_comp_names(&ctx) {
+                Ok(targets) => targets,
+                Err(e) => {
+                    for _ in 0..=clauses.len() {
+                        self.leave();
+                    }
+                    return Err(e);
+                }
+            };
             match self.bump() {
                 Tok::Ident(ref s) if s == "in" => {}
                 other => {
@@ -3837,56 +3850,58 @@ impl<'a> Parser<'a> {
         Ok(Val::List(out))
     }
 
-    /// Loop targets after `for`: `x`, `x, z`, `(x, z)`, `(x, z,)` or `(x,)`.
-    /// Returns the target names and whether elements must be unpacked (true when
-    /// a comma was present, so `(x)` binds whole elements while `(x,)` unpacks 1-tuples).
-    fn parse_comp_targets(&mut self, ctx: &str) -> Result<(Vec<String>, bool), String> {
-        let parenthesized = matches!(self.peek(), Tok::LParen);
-        if parenthesized {
+    /// The loop names between `for` and `in`, and whether each element is unpacked into them.
+    /// A comma asks for unpacking, so `(x,)` unpacks one value while `x` and `(x)` take the element.
+    fn parse_comp_names(&mut self, ctx: &str) -> Result<(Vec<String>, bool), String> {
+        let in_parens = matches!(self.peek(), Tok::LParen);
+        if in_parens {
             self.advance();
         }
         let mut names: Vec<String> = Vec::new();
-        let mut saw_comma = false;
+        let mut unpack = false;
+        let mut after = if in_parens { "'('" } else { "'for'" };
         loop {
-            let after = match (names.is_empty(), parenthesized) {
-                (true, false) => "'for'",
-                (true, true) => "'('",
-                (false, _) => "','",
-            };
-            let name = match self.bump() {
+            // A name is due here; only `(x, y,)` may stop after a comma instead.
+            if in_parens && unpack && matches!(self.peek(), Tok::RParen) {
+                break;
+            }
+            match self.bump() {
                 Tok::Ident(s)
                     if !matches!(
                         s.as_str(),
                         "for" | "in" | "def" | "if" | "else" | "and" | "or" | "not"
                     ) =>
                 {
-                    s
+                    if names.contains(&s) {
+                        return Err(format!("{ctx}: loop variable '{s}' is named twice"));
+                    }
+                    names.push(s);
                 }
                 other => {
                     return Err(format!(
                         "{ctx}: expected loop variable name after {after}, got {}",
                         other.describe()
-                    ))
+                    ));
                 }
-            };
-            if names.contains(&name) {
-                return Err(format!("{ctx}: loop variable '{name}' is named twice"));
             }
-            names.push(name);
-            if matches!(self.peek(), Tok::Comma) {
-                self.advance();
-                saw_comma = true;
-                if parenthesized && matches!(self.peek(), Tok::RParen) {
-                    break;
-                }
-            } else {
+            if !matches!(self.peek(), Tok::Comma) {
                 break;
             }
+            self.advance();
+            unpack = true;
+            after = "','";
         }
-        if parenthesized {
-            self.expect(&Tok::RParen)?;
+        if in_parens {
+            let found = self.bump();
+            if found != Tok::RParen {
+                return Err(format!(
+                    "{ctx}: expected ',' or ')' after loop variable '{}', got {}",
+                    names.join(", "),
+                    found.describe()
+                ));
+            }
         }
-        Ok((names, saw_comma))
+        Ok((names, unpack))
     }
 
     fn eval_macro_call(
@@ -4538,78 +4553,62 @@ impl<'a> Parser<'a> {
                         .collect(),
                 ));
             }
-            "len" | "sum" => {
-                // Both keyword aliases name the same input as position zero.
-                if pos.len() + kw.len() > 1 {
-                    return Err(format!("{ctx}: multiple values for argument 'xs'"));
-                }
-                let v = pos
-                    .first()
-                    .or_else(|| kw.values().next())
-                    .ok_or_else(|| format!("{ctx}: missing argument 'xs' (pos 0)"))?;
-                let items = match v {
-                    Val::Num3(_) if name == "len" => return Ok(Val::Num(3.0)),
-                    Val::Num3([a, b, c]) => return finite_result(*a + *b + *c, &ctx),
-                    Val::List(items) if name == "len" => return Ok(Val::Num(items.len() as f64)),
-                    Val::List(items) => items,
-                    Val::Str(s) | Val::BareAxis(s) if name == "len" => {
-                        return Ok(Val::Num(s.chars().count() as f64));
-                    }
-                    _ if name == "len" => return Err(format!("{ctx}: expected list or string")),
-                    _ => return Err(format!("{ctx}: expected list of numbers")),
+            "len" => {
+                return match only_list_arg(&pos, &kw, &ctx)?.item_count() {
+                    Some(count) => Ok(Val::Num(count as f64)),
+                    None => Err(format!("{ctx}: expected list or string")),
                 };
+            }
+            "sum" => {
                 let mut total = 0.0;
-                for item in items {
-                    total += item.as_num(&ctx)?;
+                match only_list_arg(&pos, &kw, &ctx)? {
+                    Val::Num3(xyz) => xyz.iter().for_each(|n| total += n),
+                    Val::List(items) => {
+                        for item in items {
+                            total += item.as_num(&ctx)?;
+                        }
+                    }
+                    _ => return Err(format!("{ctx}: expected list of numbers")),
                 }
                 return finite_result(total, &ctx);
             }
-            "bezier" => {
+            "bezier" | "nurbs" | "bspline" | "spline" | "curve" => {
                 let ctrl_val = kw.get_any(&["points", "pts"]).or(pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?;
                 let (ctrl, is_2d) = parse_curve_points(ctrl_val, &ctx)?;
-                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
-                let pts = sculta_core::curves::eval_bezier_3d(&ctrl, segs)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
-                return Ok(curve_points_to_val(pts, is_2d));
-            }
-            "nurbs" | "bspline" => {
-                let ctrl_val = kw.get_any(&["points", "pts"]).or(pos.first())
-                    .ok_or(format!("{ctx}: missing control points"))?;
-                let (ctrl, is_2d) = parse_curve_points(ctrl_val, &ctx)?;
-                let degree = whole_count(get_num_any(1, &["degree", "deg"], Some(3.0))?, &ctx)?;
-                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "nurbs", "segs", segs, 4, 128);
-                let weights: Option<Vec<f64>> = kw
-                    .get("weights")
-                    .map(|v| match v {
-                        Val::Num3([a, b, c]) => Ok(vec![*a, *b, *c]),
-                        Val::List(items) => items
-                            .iter()
-                            .map(|it| it.as_num(&ctx))
-                            .collect::<Result<Vec<_>, _>>(),
-                        _ => Err(format!("{ctx}: weights must be list of numbers")),
-                    })
-                    .transpose()?;
-                let pts =
-                    sculta_core::curves::eval_nurbs_3d(&ctrl, weights.as_deref(), degree, segs)
-                        .map_err(|e| format!("{ctx}: {e}"))?;
-                return Ok(curve_points_to_val(pts, is_2d));
-            }
-            "spline" | "curve" => {
-                let ctrl_val = kw.get_any(&["points", "pts"]).or(pos.first())
-                    .ok_or(format!("{ctx}: missing control points"))?;
-                let (ctrl, is_2d) = parse_curve_points(ctrl_val, &ctx)?;
-                let segs = whole_count(get_num_any(1, &["segs", "segments", "n"], Some(12.0))?, &ctx)?;
-                let closed = kw
-                    .get("closed")
-                    .or(pos.get(2))
-                    .map(|v| v.as_bool(&ctx))
-                    .transpose()?
-                    .unwrap_or(false);
-                let pts = sculta_core::curves::eval_catmull_rom_3d(&ctrl, segs, closed)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let count_arg = |idx: usize, keys: &[&str], default: f64| {
+                    whole_count(get_num_any(idx, keys, Some(default))?, &ctx)
+                };
+                let sampled = match name {
+                    "bezier" => {
+                        let segs = count_arg(1, &["segs", "segments"], 24.0)?;
+                        warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
+                        sculta_core::curves::eval_bezier_3d(&ctrl, segs)
+                    }
+                    "nurbs" | "bspline" => {
+                        let degree = count_arg(1, &["degree", "deg"], 3.0)?;
+                        let segs = count_arg(2, &["segs", "segments"], 32.0)?;
+                        warn_if_clamped(self.scene, "nurbs", "segs", segs, 4, 128);
+                        let weights: Option<Vec<f64>> = match kw.get("weights") {
+                            None => None,
+                            Some(Val::Num3(three)) => Some(three.to_vec()),
+                            Some(Val::List(items)) => {
+                                Some(items.iter().map(|w| w.as_num(&ctx)).collect::<Result<_, _>>()?)
+                            }
+                            Some(_) => return Err(format!("{ctx}: weights must be list of numbers")),
+                        };
+                        sculta_core::curves::eval_nurbs_3d(&ctrl, weights.as_deref(), degree, segs)
+                    }
+                    _ => {
+                        let segs = count_arg(1, &["segs", "segments", "n"], 12.0)?;
+                        let closed = match kw.get("closed").or(pos.get(2)) {
+                            Some(v) => v.as_bool(&ctx)?,
+                            None => false,
+                        };
+                        sculta_core::curves::eval_catmull_rom_3d(&ctrl, segs, closed)
+                    }
+                };
+                let pts = sampled.map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(curve_points_to_val(pts, is_2d));
             }
             "clearance" => {
@@ -5720,14 +5719,19 @@ impl<'a> Parser<'a> {
                 };
                 let mut face_indices: Vec<Vec<usize>> = Vec::with_capacity(face_rows.len());
                 for (fi, row) in face_rows.iter().enumerate() {
-                    let Val::List(idxs) = row else {
-                        return Err(format!(
-                            "{ctx}: face {fi} must be a tuple/list of vertex indices"
-                        ));
+                    let idxs: Vec<f64> = match row {
+                        Val::Num3(triangle) => triangle.to_vec(),
+                        Val::List(items) => {
+                            items.iter().map(|v| v.as_num(&ctx)).collect::<Result<_, _>>()?
+                        }
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: face {fi} must be a tuple/list of vertex indices"
+                            ));
+                        }
                     };
                     let mut fv = Vec::with_capacity(idxs.len());
-                    for item in idxs {
-                        let raw = item.as_num(&ctx)?;
+                    for raw in idxs {
                         if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
                             return Err(format!(
                                 "{ctx}: face {fi} vertex index must be a non-negative integer (got {raw})"
@@ -6277,7 +6281,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 // Some names are both a call and a pipe op (group, anchor): list each once.
-                let mut known: Vec<&str> = CALL_NAMES.to_vec();
+                let mut known = CALL_NAMES.to_vec();
                 known.extend(PIPE_OP_NAMES.iter().filter(|op| !CALL_NAMES.contains(op)));
                 return Err(format!(
                     "{ctx}: unknown function '{name}'{}",
@@ -6985,8 +6989,21 @@ impl<'a> Parser<'a> {
                 .map(|m| (m, known_certs, known_checks))
                 .map_err(|err| attach_topic_usage_hint(op_name, err));
         }
-        let key = self.op_key(&mesh, known_certs, known_checks, op_name, &pos, &kw);
-        if let Some(hit) = key.as_ref().and_then(|k| self.scene.cached_op(k)) {
+        let key = if self.scene.has_op_cache() && is_remembered_call(op_name, &pos, &kw) {
+            let mut key = OpKeyBuilder::new();
+            key.text(op_name);
+            key.debug(&(known_certs, known_checks));
+            if op_name == "repair" {
+                // Its report names the part.
+                key.text(self.current_target.as_deref().unwrap_or(""));
+            }
+            key.mesh(&mesh);
+            describe_args(&mut key, &pos, &kw);
+            self.scene.op_key(key)
+        } else {
+            None
+        };
+        if let Some(hit) = key.as_ref().and_then(|key| self.scene.cached_op(key)) {
             return Ok(hit);
         }
         let mark = self.scene.op_mark();
@@ -7039,7 +7056,7 @@ impl<'a> Parser<'a> {
             (None, (None, None))
         };
 
-        let (res, events) = sculta_core::boolean::with_tool_nudge_report(|| {
+        let (result, events) = sculta_core::boolean::with_tool_nudge_report(|| {
             if is_boolean_op(op_name) {
                 self.apply_boolean_op_certified(mesh, known_certs, op_name, pos, kw, line)
                     .map(|(m, certs)| (m, Some(certs), (None, None)))
@@ -7066,52 +7083,9 @@ impl<'a> Parser<'a> {
                 return Err(self.map_scene_err(&context, err));
             }
         } else if let Some(key) = key {
-            self.scene.store_op(key, &mark, &res);
+            self.scene.store_op(key, mark, &result);
         }
-        Ok(res)
-    }
-
-    /// Cache key of a pipe operation, when it is costly and its result depends only on its
-    /// inputs. `None` without a cache.
-    fn op_key(
-        &self,
-        mesh: &PolyMesh,
-        certs: Option<(bool, bool)>,
-        checks: CachedChecks,
-        op_name: &str,
-        pos: &[Val],
-        kw: &KwArgs,
-    ) -> Option<OpKey> {
-        let cacheable = is_boolean_op(op_name)
-            || is_smooth_boolean_op(op_name)
-            || matches!(
-                op_name,
-                "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv" | "decimate" | "lod"
-                    | "solidify" | "deform" | "unwrap" | "uv" | "repair" | "remesh" | "bisect" | "imprint"
-            );
-        if !cacheable
-            || !self.scene.has_op_cache()
-            || kw.contains_key("fn")
-            || pos.iter().chain(kw.values()).any(|v| matches!(v, Val::Lambda(_)))
-        {
-            return None;
-        }
-        let mut key = OpKeyBuilder::default();
-        key.text(op_name);
-        // Repair reports by part name, and the face budget turns large results into errors.
-        key.debug(&(certs, checks, self.scene.max_faces_per_part));
-        if op_name == "repair" {
-            key.debug(&self.current_target);
-        }
-        key.mesh(mesh);
-        pos.iter().for_each(|v| v.hash_content(&mut key));
-        let mut pairs: Vec<(&str, &Val)> = kw.0.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        pairs.sort_unstable_by_key(|&(k, _)| k);
-        for (name, val) in pairs {
-            key.text(name);
-            val.hash_content(&mut key);
-        }
-        self.scene.op_key(key)
+        Ok(result)
     }
 
     fn apply_boolean_op_certified(
@@ -7127,14 +7101,20 @@ impl<'a> Parser<'a> {
         if let Some(allowed) = allowed_pipe_kwargs(op_name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
-        check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), &ctx)?;
+        check_positional_count(
+            pos.len(),
+            max_pipe_positional(op_name),
+            allowed_pipe_kwargs(op_name),
+            &ctx,
+        )?;
         let op_id = self.scene.next_op();
         let kind = match op_name {
             "add" | "union" => BoolOp::Union,
             "intersect" => BoolOp::Intersect,
             _ => BoolOp::Difference,
         };
-        let operand = pos.first().or(kw.get("other")).ok_or(format!("{ctx}: missing operand"))?;
+        let operand = pos.first().or(kw.get("other"))
+            .ok_or(format!("{ctx}: missing operand mesh"))?;
         // A list operand stands for its union: add/cut take every mesh as a tool;
         // intersect keeps what lies inside any of them.
         let mut others: Vec<PolyMesh> = match operand {
@@ -7370,7 +7350,12 @@ impl<'a> Parser<'a> {
             if let Some(allowed) = allowed_pipe_kwargs(op_name) {
                 check_allowed_kwargs(&kw, allowed, &ctx)?;
             }
-            check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), &ctx)?;
+            check_positional_count(
+                pos.len(),
+                max_pipe_positional(op_name),
+                allowed_pipe_kwargs(op_name),
+                &ctx,
+            )?;
         }
         let mut kw_name_idx: Option<usize> = None;
         let mut kw_color: Option<usize> = None;
@@ -7953,16 +7938,11 @@ impl<'a> Parser<'a> {
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
                 }
-                warn_if_outside_unit(self.scene, &ctx, "color", &rgba[..3]);
-                warn_if_outside_unit(self.scene, &ctx, "alpha", &rgba[3..]);
-                warn_if_outside_unit(self.scene, &ctx, "metallic", &[metallic]);
-                warn_if_outside_unit(self.scene, &ctx, "roughness", &[roughness]);
-                rgba = [
-                    rgba[0].clamp(0.0, 1.0),
-                    rgba[1].clamp(0.0, 1.0),
-                    rgba[2].clamp(0.0, 1.0),
-                    rgba[3].clamp(0.0, 1.0),
-                ];
+                warn_if_rgba_outside_unit(self.scene, &ctx, "color", &rgba);
+                for (param, value) in [("metallic", metallic), ("roughness", roughness)] {
+                    warn_if_outside_unit(self.scene, &ctx, param, &[value]);
+                }
+                let rgba = rgba.map(|channel| channel.clamp(0.0, 1.0));
                 let emissive = if let Some(ev) = kw.get("emissive") {
                     let v = ev.as_vec3(&ctx)?;
                     let e = [v.x as f32, v.y as f32, v.z as f32];
@@ -8079,14 +8059,8 @@ impl<'a> Parser<'a> {
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
                 }
-                warn_if_outside_unit(self.scene, &ctx, "color", &rgba[..3]);
-                warn_if_outside_unit(self.scene, &ctx, "alpha", &rgba[3..]);
-                rgba = [
-                    rgba[0].clamp(0.0, 1.0),
-                    rgba[1].clamp(0.0, 1.0),
-                    rgba[2].clamp(0.0, 1.0),
-                    rgba[3].clamp(0.0, 1.0),
-                ];
+                warn_if_rgba_outside_unit(self.scene, &ctx, "color", &rgba);
+                let rgba = rgba.map(|channel| channel.clamp(0.0, 1.0));
                 let tag_filter = kw.get_any(&["faces", "tag"])
                     .map(|v| v.as_str(&ctx))
                     .transpose()?;
@@ -8193,7 +8167,7 @@ impl<'a> Parser<'a> {
                     .map(|x| {
                         if x.is_finite() && x < 4.0 {
                             self.scene.push_warning(format!(
-                                "decimate: faces={x} clamped to 4 (minimum)"
+                                "decimate: faces={x} clamped to 4 (a closed solid has at least 4 faces)"
                             ));
                         }
                         x.max(4.0) as usize
@@ -8210,7 +8184,12 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
-                warn_if_clamped_f64(self.scene, "smooth", "angle", angle, 0.0, 180.0);
+                if angle.is_finite() && !(0.0..=180.0).contains(&angle) {
+                    self.scene.push_warning(format!(
+                        "smooth: angle={angle} clamped to {} (allowed: 0 to 180 degrees)",
+                        angle.clamp(0.0, 180.0)
+                    ));
+                }
                 let clamped = angle.clamp(0.0, 180.0);
                 mesh.smooth_angle_deg = if clamped > 0.0 { Some(clamped) } else { None };
                 mesh.weighted_normals = clamped > 0.0 && weighted;
@@ -8634,20 +8613,17 @@ impl<'a> Parser<'a> {
                 let mut params = sculta_core::ops::VColorParams::default();
                 if let Some(cv) = kw.get("color").or(pos.first()) {
                     let c = cv.as_rgba(&ctx)?;
-                    warn_if_outside_unit(self.scene, &ctx, "color", &c[..3]);
-                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    warn_if_rgba_outside_unit(self.scene, &ctx, "color", &c);
                     params.color = Some(c);
                 }
                 if let Some(lv) = kw.get("low") {
                     let c = lv.as_rgba(&ctx)?;
-                    warn_if_outside_unit(self.scene, &ctx, "low", &c[..3]);
-                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    warn_if_rgba_outside_unit(self.scene, &ctx, "low", &c);
                     params.low = Some(c);
                 }
                 if let Some(hv) = kw.get("high") {
                     let c = hv.as_rgba(&ctx)?;
-                    warn_if_outside_unit(self.scene, &ctx, "high", &c[..3]);
-                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    warn_if_rgba_outside_unit(self.scene, &ctx, "high", &c);
                     params.high = Some(c);
                 }
                 if params.low.is_some() != params.high.is_some() {
@@ -8678,8 +8654,7 @@ impl<'a> Parser<'a> {
                         }
                         let stop_pos = pair[0].as_num(&ctx)?;
                         let col = pair[1].as_rgba(&ctx)?;
-                        warn_if_outside_unit(self.scene, &ctx, "ramp", &col[..3]);
-                        warn_if_outside_unit(self.scene, &ctx, "alpha", &col[3..]);
+                        warn_if_rgba_outside_unit(self.scene, &ctx, "ramp", &col);
                         stops.push((stop_pos, col));
                     }
                     params.ramp = Some(stops);
@@ -8698,8 +8673,7 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(shv) = kw.get("shadow") {
                     let c = shv.as_rgba(&ctx)?;
-                    warn_if_outside_unit(self.scene, &ctx, "shadow", &c[..3]);
-                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    warn_if_rgba_outside_unit(self.scene, &ctx, "shadow", &c);
                     params.shadow = Some(c);
                 }
                 if let Some(av) = kw.get("ambient") {
@@ -9402,6 +9376,7 @@ pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangEr
     crate::eval_script_typed(scene, crate::Dialect::Pipe, src).map(|_| ())
 }
 
+/// Run a script as is. Transactions and the policy for shifted Booleans are the caller's.
 pub(crate) fn eval_pipe_inner(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {
     let toks: Arc<[(Tok, usize)]> = Arc::from(tokenize(src).map_err(crate::LangError::Message)?);
     let mut vars = HashMap::new();

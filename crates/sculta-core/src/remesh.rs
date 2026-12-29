@@ -16,7 +16,7 @@ use smallvec::{smallvec, SmallVec};
 pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<PolyMesh, String> {
     if !voxel_size.is_finite() || voxel_size < 0.0 {
         return Err(format!(
-            "remesh: voxel_size must be finite and >= 0 (got {voxel_size}). Use 0 for automatic sizing."
+            "remesh: voxel_size must be finite and >= 0 (got {voxel_size}); 0 selects automatic sizing"
         ));
     }
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
@@ -556,8 +556,9 @@ fn remesh_voxel_once(mesh: &PolyMesh, requested_h: f64, op_id: u32) -> Result<Po
     Ok(out)
 }
 
-/// Direct half-space clipping with a planar cap when no original boundary survives the cut.
-/// Shares exact boundary vertex indices between the clipped shell and cap without 3D CSG splitting.
+/// Clip `mesh` to the half-space `dir · x <= d_plane` without a boolean. A closed solid gets a flat
+/// `bisect_cap`; a surface that is still open on the kept side is clipped and left uncapped.
+/// `None` means the cut could not be sealed and the caller should use a slower method.
 pub(crate) fn bisect_plane_direct(
     mesh: &PolyMesh,
     dir: Vec3,
@@ -582,8 +583,8 @@ pub(crate) fn bisect_plane_direct(
         return Some(PolyMesh::new());
     }
 
-    // A retained source boundary can join the cut contour. Clip that surface without a cap
-    // so triangulation cannot stitch across the original opening.
+    // Open or closed is decided by what survives the cut: a boundary edge that is entirely cut away
+    // leaves a rim on the plane that the cap can close.
     let has_retained_boundary = !mesh.manifold_certified()
         && mesh.build_adjacency().edge_faces.iter().any(|(&(u, v), faces)| {
             faces.len() == 1
@@ -665,7 +666,7 @@ pub(crate) fn bisect_plane_direct(
             match n_kept {
                 0 => {}
                 3 => {
-                    // Keep coplanar source faces when no cap will replace them.
+                    // On a closed solid the cap replaces triangles lying in the plane.
                     if has_retained_boundary || tri.iter().any(|&vi| sd[vi] < -eps) {
                         let a = get_kept_v(tri[0], &mut vert_map, &mut out);
                         let b = get_kept_v(tri[1], &mut vert_map, &mut out);
@@ -733,11 +734,9 @@ pub(crate) fn bisect_plane_direct(
     for (&(u, v), &cnt) in &directed {
         let rev_cnt = directed.get(&(v, u)).copied().unwrap_or(0);
         if cnt > rev_cnt {
-            if cnt - rev_cnt != 1
-                || [u, v]
-                    .iter()
-                    .any(|&vi| (out.verts[vi].dot(dir) - d_plane).abs() > eps)
-            {
+            // Anything but a simple gap on the plane is a defect the cap would not close.
+            let off_plane = |vi: usize| (out.verts[vi].dot(dir) - d_plane).abs() > eps;
+            if cnt - rev_cnt != 1 || off_plane(u) || off_plane(v) {
                 return None;
             }
             // Cap uses reversed direction `(v -> u)` so cap normal aligns with `+dir`.
@@ -868,9 +867,9 @@ pub(crate) fn bisect_plane_direct(
     }
 }
 
-/// Cuts `mesh` along plane `n · x = offset`, keeping `n · x <= offset`
-/// (or `n · x >= offset` when `clear_inner == true`). If an original open boundary
-/// is retained, the clipped surface is returned uncapped.
+/// Cut a mesh with the plane `normal · x = offset` and keep one side: below the plane, or above it
+/// with `clear_inner`. Solids are capped at the cut (`bisect_cap` faces) and stay closed. Surfaces
+/// that remain open on the kept side are only clipped, never turned into a solid.
 pub fn bisect_mesh(
     mesh: &PolyMesh,
     normal: Vec3,

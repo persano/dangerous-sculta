@@ -117,9 +117,9 @@ fn issue_881_bore_spec_position_diameter_through_blind_and_1to1_matching() {
                 {
                     "id": "mount_a",
                     "axis": "z",
-                    "center_mm": [5.0, 4.0],
+                    "center_mm": [-9.0, 3.5],
                     "pos_tol_mm": 0.05,
-                    "diameter_mm": 6.0,
+                    "diameter_mm": 7.0,
                     "diameter_tol_mm": 0.05,
                     "kind": "through",
                     "required": true
@@ -129,17 +129,19 @@ fn issue_881_bore_spec_position_diameter_through_blind_and_1to1_matching() {
     )
     .expect("valid spec");
 
-    // 1. Correct STL plate (Ø6 through hole at (5, 4)) passes.
-    let good = build_stl_mesh("units(\"mm\")\npart = box(40,30,6,z0=0) | cut(cyl(3,10,at=(5,4,3)))");
+    // 1. A 44 x 26 x 8 plate with a Ø7 through hole at (-9, 3.5), as specified, passes.
+    let good = build_stl_mesh(
+        "units(\"mm\")\npart = box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 3.5, 0))",
+    );
     let r_good = verify_spec_on_mesh(&good, &spec, None);
     assert!(r_good.passed, "expected pass: {r_good:?}");
     assert_eq!(r_good.passed_count, 1);
     assert_eq!(r_good.failed_count, 0);
     assert_eq!(r_good.unchecked_count, 0);
 
-    // 2. Misplaced hole at (7, 4) fails and reports ~2 mm X error.
+    // 2. The hole 1.5 mm too far along Y fails, and the report gives that error.
     let shifted =
-        build_stl_mesh("units(\"mm\")\npart = box(40,30,6,z0=0) | cut(cyl(3,10,at=(7,4,3)))");
+        build_stl_mesh("units(\"mm\")\npart = box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 5, 0))");
     let r_shift = verify_spec_on_mesh(&shifted, &spec, None);
     assert!(!r_shift.passed);
     let f = &r_shift.features[0];
@@ -147,13 +149,13 @@ fn issue_881_bore_spec_position_diameter_through_blind_and_1to1_matching() {
     assert_eq!(f.status, FeatureCheckStatus::Fail);
     assert_eq!(f.units, "mm");
     let errs = f.errors.as_ref().expect("errors");
-    assert!((errs.delta_mm[0] - 2.0).abs() < 0.05, "expected +2 mm X delta, got {:?}", errs.delta_mm);
-    assert!((errs.position_error_mm - 2.0).abs() < 0.05);
+    assert!((errs.delta_mm[1] - 1.5).abs() < 0.05, "expected +1.5 mm Y delta, got {:?}", errs.delta_mm);
+    assert!((errs.position_error_mm - 1.5).abs() < 0.05);
 
-    // 3. Blind pocket at (5, 4) (depth 4 mm in 6 mm plate) fails `through` requirement,
-    //    and passes a matching `blind` depth requirement.
+    // 3. A pocket in the right place, 5 mm deep in the 8 mm plate, fails the `through`
+    //    requirement, and passes a matching `blind` depth requirement.
     let blind = build_stl_mesh(
-        "units(\"mm\")\npart = box(40,30,6,z0=0) | cut(cyl(3,6,z0=2,at=(5,4,0)))",
+        "units(\"mm\")\npart = box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 3.5, 4))",
     );
     let r_blind_vs_through = verify_spec_on_mesh(&blind, &spec, None);
     assert!(!r_blind_vs_through.passed);
@@ -169,12 +171,12 @@ fn issue_881_bore_spec_position_diameter_through_blind_and_1to1_matching() {
                 {
                     "id": "pocket_a",
                     "axis": "z",
-                    "center_mm": [5.0, 4.0],
+                    "center_mm": [-9.0, 3.5],
                     "pos_tol_mm": 0.05,
-                    "diameter_mm": 6.0,
+                    "diameter_mm": 7.0,
                     "diameter_tol_mm": 0.05,
                     "kind": "blind",
-                    "depth_mm": 4.0,
+                    "depth_mm": 5.0,
                     "depth_tol_mm": 0.1
                 }
             ]
@@ -189,8 +191,8 @@ fn issue_881_bore_spec_position_diameter_through_blind_and_1to1_matching() {
         r#"{
             "units": "mm",
             "bores": [
-                { "id": "h1", "axis": "z", "center_mm": [5.0, 4.0], "diameter_mm": 6.0 },
-                { "id": "h2", "axis": "z", "center_mm": [5.0, 4.0], "diameter_mm": 6.0 }
+                { "id": "h1", "axis": "z", "center_mm": [-9.0, 3.5], "diameter_mm": 7.0 },
+                { "id": "h2", "axis": "z", "center_mm": [-9.0, 3.5], "diameter_mm": 7.0 }
             ]
         }"#,
     )
@@ -354,15 +356,15 @@ fn cli_and_mcp_parity_for_placement_spec_and_calibration() {
         "params": {
             "name": "print_check",
             "arguments": {
-                "input": "units(\"mm\")\npart = box(40,30,6,z0=0) | cut(cyl(3,10,at=(7,4,3)))",
+                "input": "units(\"mm\")\npart = box(44, 26, 8) | cut(cyl(3.5, 10), at=(-9, 5, 0))",
                 "printer": "bambu_x2d",
                 "spec": {
                     "units": "mm",
                     "bores": [{
                         "id": "m1",
                         "axis": "z",
-                        "center_mm": [5.0, 4.0],
-                        "diameter_mm": 6.0,
+                        "center_mm": [-9.0, 3.5],
+                        "diameter_mm": 7.0,
                         "pos_tol_mm": 0.05,
                         "diameter_tol_mm": 0.05,
                         "kind": "through"

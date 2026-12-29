@@ -58,20 +58,29 @@ impl PolyMesh {
     /// Compute non-mutating smoothstep influence weights in `[0.0, 1.0]` for every vertex
     /// relative to the closest seed in `seeds`, decaying to `0.0` at `radius` (#907).
     ///
-    /// # Examples
+    /// A vertex at distance `d` gets `1 - t^2 (3 - 2 t)` with `t = d / radius`. Without seeds every
+    /// weight is 0. Fails for a seed out of range, a radius that is not finite and positive, and
+    /// a mesh with a non-finite vertex.
+    ///
     /// ```
-    /// use sculta_core::{influence::Distance, math::Vec3, mesh::{Face, PolyMesh}};
-    /// let mut m = PolyMesh::new();
-    /// m.verts = vec![
-    ///     Vec3::new(0., 0., 0.),
-    ///     Vec3::new(1., 0., 0.),
-    ///     Vec3::new(1., 1., 0.),
-    ///     Vec3::new(0., 1., 0.),
-    ///     Vec3::new(0., 0., 1.),
-    /// ];
-    /// m.faces.push(Face::new(vec![0, 1, 2, 3], 0, 0));
-    /// assert_eq!(m.soft_weights(&[0], 2., Distance::Edges).unwrap(), [1., 0.5, 0., 0.5, 0.]);
-    /// assert_eq!(m.soft_weights(&[0], 2., Distance::Volume).unwrap()[4], 0.5);
+    /// use sculta_core::influence::Distance;
+    /// use sculta_core::math::Vec3;
+    /// use sculta_core::PolyMesh;
+    ///
+    /// // A strip of two unit squares; pull on its left end.
+    /// let mut strip = PolyMesh::new();
+    /// for x in 0..3 {
+    ///     strip.add_vert(Vec3::new(f64::from(x), 0.0, 0.0));
+    ///     strip.add_vert(Vec3::new(f64::from(x), 1.0, 0.0));
+    /// }
+    /// strip.add_face([0, 2, 3, 1], 1, None);
+    /// strip.add_face([2, 4, 5, 3], 1, None);
+    ///
+    /// let weights = strip.soft_weights(&[0, 1], 2.0, Distance::Edges)?;
+    /// assert_eq!(weights[0], 1.0);
+    /// assert_eq!(weights[2], 0.5); // Halfway to the radius.
+    /// assert_eq!(weights[4], 0.0); // On the radius.
+    /// # Ok::<(), String>(())
     /// ```
     pub fn soft_weights(
         &self,

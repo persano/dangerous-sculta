@@ -41,6 +41,30 @@ struct SdfMesh {
     bounds: Aabb,
 }
 
+/// Distances to one mesh along a grid row, in order of increasing x. A step changes a distance by
+/// at most its own length, so each result limits the search for the next.
+struct RowDistance<'a> {
+    mesh: &'a SdfMesh,
+    x: f64,
+    dist: f64,
+}
+
+impl<'a> RowDistance<'a> {
+    fn new(mesh: &'a SdfMesh) -> Self {
+        Self { mesh, x: 0.0, dist: f64::INFINITY }
+    }
+
+    /// Unsigned distance at `p`. `h` is the grid spacing and sets the allowance for rounding.
+    fn at(&mut self, p: Vec3, h: f64) -> f64 {
+        let reach = self.dist + (p.x - self.x);
+        self.x = p.x;
+        self.dist = self
+            .mesh
+            .unsigned_dist_within(p, reach * (1.0 + 1e-9) + 1e-9 * h);
+        self.dist
+    }
+}
+
 impl SdfMesh {
     fn build(mesh: &PolyMesh) -> Result<Self, String> {
         let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
@@ -78,12 +102,11 @@ impl SdfMesh {
         self.unsigned_dist_within(p, f64::INFINITY)
     }
 
-    /// [`Self::unsigned_dist`] given an upper bound on the answer, which prunes the search. A
-    /// bound that turns out too small falls back to the unbounded search.
+    /// Same result as [`Self::unsigned_dist`], found sooner when the distance is below `bound`.
     fn unsigned_dist_within(&self, p: Vec3, bound: f64) -> f64 {
         let pbb = Aabb { min: p, max: p };
-        let start_d2 = bound * bound;
-        let mut best_d2 = start_d2;
+        let bound_d2 = bound * bound;
+        let mut best_d2 = bound_d2;
         self.bvh
             .traverse_closest(&pbb, &mut best_d2, false, |leaf, cur| {
                 for &ti in leaf {
@@ -103,8 +126,8 @@ impl SdfMesh {
                 }
                 false
             });
-        if best_d2 >= start_d2 && start_d2 < f64::INFINITY {
-            return self.unsigned_dist_within(p, f64::INFINITY);
+        if best_d2 >= bound_d2 && bound_d2.is_finite() {
+            return self.unsigned_dist(p);
         }
         best_d2.sqrt()
     }

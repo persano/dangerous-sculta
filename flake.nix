@@ -29,7 +29,7 @@
             meta = with pkgs.lib; {
               description = "Headless pure-Rust 3D polyhedral modeling engine for AI agents";
               homepage = "https://github.com/wrong-nebula/sculta";
-              license = licenses.gpl3Plus;
+              license = licenses.mit;
               mainProgram = "sculta";
             };
           };

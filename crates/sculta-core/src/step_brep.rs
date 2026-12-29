@@ -466,7 +466,7 @@ fn push_step_escaped_str(out: &mut String, s: &str) {
 }
 
 /// Maximum legitimate chord sagitta for a `segs >= 16` polyhedral mesh face split by CSG.
-fn surface_validation_tol(surf: &AnalyticSurface, char_len: f64) -> (f64, f64) {
+pub(crate) fn surface_validation_tol(surf: &AnalyticSurface, char_len: f64) -> (f64, f64) {
     let base = 1e-4 * char_len;
     // Chord sagitta of an inscribed 16-gon is R * (1 - cos(pi/16)) ~= 0.0192 * R.
     // A CSG split point on a chord face can sit inward by up to ~0.025 * R (negative signed dist)
@@ -945,7 +945,7 @@ fn build_half_edges_into(
 }
 
 #[inline]
-fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
+pub(crate) fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
     match *s {
         AnalyticSurface::Plane { origin, normal, .. } => {
             let d = (p - origin).dot(normal);
@@ -998,7 +998,7 @@ fn in_surface_band(s: &AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> b
 /// sqrt-free conservative fast path (`0.65^2 = 0.4225`, safe accept `> 0.43`, safe reject `< 0.415`)
 /// with exact fallback near the boundary.
 #[inline]
-fn tri_normal_aligned(
+pub(crate) fn tri_normal_aligned(
     s: &AnalyticSurface,
     same_sense: bool,
     cross: Vec3,
@@ -1188,52 +1188,40 @@ fn append_analytic_step_solid_inner(
         if !s.is_valid() {
             return None;
         }
-        // A plane only ever matches a plane and a quadric a quadric, so search one list.
+        // Registered planes already face outward; quadrics keep their own orientation flag.
         let is_plane = matches!(s, AnalyticSurface::Plane { .. });
-        let same_kind = if is_plane {
-            &mut canon_planes
+        let sense = is_plane || sr.same_sense;
+        let known_id = if is_plane {
+            canon_planes.iter().find(|&&id| {
+                canon_surfs[id as usize].same_oriented_plane(true, &s, sr.same_sense, merge_tol)
+            })
         } else {
-            &mut canon_quadrics
+            canon_quadrics.iter().find(|&&id| {
+                canon_surfs[id as usize].same_oriented_quadric(true, &s, true, merge_tol)
+            })
         };
-        let found = same_kind.iter().copied().find(|&idx| {
-            let existing = &canon_surfs[idx as usize];
-            if is_plane {
-                existing.same_oriented_plane(true, &s, sr.same_sense, merge_tol)
-            } else {
-                existing.same_oriented_quadric(true, &s, true, merge_tol)
+        let id = match known_id {
+            Some(&id) => id,
+            None => {
+                let new_id = canon_surfs.len() as u32;
+                let stored = match s {
+                    AnalyticSurface::Plane { origin, normal, ref_dir } if !sr.same_sense => {
+                        AnalyticSurface::Plane {
+                            origin,
+                            normal: -normal,
+                            ref_dir: ortho_ref_dir(-normal, Some(ref_dir)),
+                        }
+                    }
+                    _ => s,
+                };
+                if is_plane { &mut canon_planes } else { &mut canon_quadrics }.push(new_id);
+                surf_tols.push(surface_validation_tol(&stored, char_len));
+                canon_surfs.push(stored);
+                new_id
             }
-        });
-        if let Some(idx) = found {
-            let mapped = SurfaceRef::new(idx, is_plane || sr.same_sense);
-            canon_map[slot] = Some(mapped);
-            return Some(mapped);
-        }
-        // Normalize Plane so stored normal matches its effective outward orientation (`same_sense = true`).
-        let (stored, sense) = match s {
-            AnalyticSurface::Plane {
-                origin,
-                normal,
-                ref_dir,
-            } if !sr.same_sense => {
-                let n = -normal;
-                (
-                    AnalyticSurface::Plane {
-                        origin,
-                        normal: n,
-                        ref_dir: ortho_ref_dir(n, Some(ref_dir)),
-                    },
-                    true,
-                )
-            }
-            _ => (s, sr.same_sense),
         };
-        let new_id = canon_surfs.len() as u32;
-        same_kind.push(new_id);
-        surf_tols.push(surface_validation_tol(&stored, char_len));
-        canon_surfs.push(stored);
-        let mapped = SurfaceRef::new(new_id, sense);
-        canon_map[slot] = Some(mapped);
-        Some(mapped)
+        canon_map[slot] = Some(SurfaceRef::new(id, sense));
+        canon_map[slot]
     };
 
     // 2. Canonicalize surfaces inline, triangulate, and validate every triangle against its tagged

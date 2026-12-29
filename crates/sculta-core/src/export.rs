@@ -6,12 +6,14 @@
 use crate::analytic::ortho_ref_dir;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh, TangentMode, Texture};
+use crate::print_facets::refine_curved_facets;
 use crate::units::Unit;
 use smallvec::{smallvec, SmallVec};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -140,20 +142,28 @@ fn build_gltf_material(
     obj
 }
 
-/// The glTF `images`, `samplers` and `textures` of one GLB. Each distinct image is written once,
-/// as its stored PNG or JPEG bytes.
+/// Embedded images of one GLB file, collected while its materials are written.
+/// Images, samplers and textures are each stored once, in the order they are first needed.
 #[derive(Default)]
-struct GlbTextures<'a> {
-    images: Vec<&'a Texture>,
+struct TextureTable {
+    images: Vec<Texture>,
     samplers: Vec<[u16; 4]>,
-    /// (image, sampler) of each glTF texture; no sampler when none was set.
+    /// `(image, sampler)` pairs; `None` when the texture sets no sampler field.
     textures: Vec<(usize, Option<usize>)>,
 }
 
-impl<'a> GlbTextures<'a> {
-    /// Point `obj` (a glTF material) at the material's images. A primitive without `TEXCOORD_0`
-    /// has nothing to sample them with, so it gets the material without them.
-    fn attach(&mut self, obj: &mut serde_json::Value, mat: &'a Material, has_uvs: bool) {
+/// Position of the first item accepted by `same`, appending `make()` when there is none.
+fn find_or_push<T>(list: &mut Vec<T>, same: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> usize {
+    list.iter().position(same).unwrap_or_else(|| {
+        list.push(make());
+        list.len() - 1
+    })
+}
+
+impl TextureTable {
+    /// Reference `mat`'s images from its glTF object. A primitive without `TEXCOORD_0` cannot
+    /// sample an image, so nothing is written for it.
+    fn attach(&mut self, obj: &mut serde_json::Value, mat: &Material, has_uvs: bool) {
         if !has_uvs {
             return;
         }
@@ -166,70 +176,91 @@ impl<'a> GlbTextures<'a> {
         }
     }
 
-    fn index(&mut self, t: &'a Texture) -> usize {
-        fn find_or_push<T: PartialEq>(list: &mut Vec<T>, item: T) -> usize {
-            list.iter().position(|e| *e == item).unwrap_or_else(|| {
-                list.push(item);
-                list.len() - 1
-            })
-        }
-        let image = match self
-            .images
-            .iter()
-            .position(|e| e.mime == t.mime && e.data == t.data)
-        {
-            Some(i) => i,
-            None => {
-                self.images.push(t);
-                self.images.len() - 1
-            }
-        };
-        let sampler = (t.sampler != [0; 4]).then(|| find_or_push(&mut self.samplers, t.sampler));
-        find_or_push(&mut self.textures, (image, sampler))
+    /// glTF texture index of `t`. The name does not distinguish two equal images.
+    fn index(&mut self, t: &Texture) -> usize {
+        let image = find_or_push(
+            &mut self.images,
+            |e| e.mime == t.mime && e.data == t.data,
+            || t.clone(),
+        );
+        let sampler = (t.sampler != [0; 4])
+            .then(|| find_or_push(&mut self.samplers, |s| *s == t.sampler, || t.sampler));
+        let pair = (image, sampler);
+        find_or_push(&mut self.textures, |p| *p == pair, || pair)
     }
 
-    /// Append the image bytes to `bin` (bufferViews numbered from `first_bv`) and return those
-    /// bufferViews with the `images`, `samplers` and `textures` arrays.
+    /// Append the image files to `bin` and return the `bufferViews`, `images`, `samplers` and
+    /// `textures` arrays. The new buffer views are numbered from `first_bv`.
     fn write(&self, bin: &mut Vec<u8>, first_bv: usize) -> [serde_json::Value; 4] {
-        let mut views = Vec::with_capacity(self.images.len());
-        let mut images = Vec::with_capacity(self.images.len());
-        for (i, t) in self.images.iter().enumerate() {
-            while bin.len() % 4 != 0 {
-                bin.push(0);
-            }
-            views.push(serde_json::json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": t.data.len() }));
-            bin.extend_from_slice(&t.data);
-            let mut img = serde_json::json!({ "bufferView": first_bv + i, "mimeType": t.mime });
-            if !t.name.is_empty() {
-                img["name"] = serde_json::json!(t.name);
-            }
-            images.push(img);
-        }
-        while bin.len() % 4 != 0 {
-            bin.push(0);
-        }
-        let samplers = self.samplers.iter().map(|s| {
-            let mut o = serde_json::Map::new();
-            for (k, &v) in ["magFilter", "minFilter", "wrapS", "wrapT"].iter().zip(s) {
-                if v != 0 {
-                    o.insert((*k).into(), v.into());
+        use serde_json::{json, Value};
+
+        let (views, images) = (first_bv..)
+            .zip(&self.images)
+            .map(|(view_index, texture)| {
+                pad4(bin);
+                let view = json!({
+                    "buffer": 0,
+                    "byteOffset": bin.len(),
+                    "byteLength": texture.data.len(),
+                });
+                bin.extend_from_slice(&texture.data);
+                let mut image = json!({ "bufferView": view_index, "mimeType": texture.mime });
+                if !texture.name.is_empty() {
+                    image["name"] = json!(texture.name);
                 }
-            }
-            serde_json::Value::Object(o)
-        });
+                (view, image)
+            })
+            .unzip();
+        pad4(bin);
+
+        const FIELDS: [&str; 4] = ["magFilter", "minFilter", "wrapS", "wrapT"];
+        let samplers = self
+            .samplers
+            .iter()
+            .map(|values| {
+                let set = FIELDS.iter().zip(values).filter(|&(_, &v)| v != 0);
+                Value::Object(set.map(|(k, &v)| (k.to_string(), json!(v))).collect())
+            })
+            .collect();
         let textures = self
             .textures
             .iter()
             .map(|&(source, sampler)| match sampler {
-                Some(sampler) => serde_json::json!({ "source": source, "sampler": sampler }),
-                None => serde_json::json!({ "source": source }),
-            });
+                Some(s) => json!({ "source": source, "sampler": s }),
+                None => json!({ "source": source }),
+            })
+            .collect();
         [
-            views.into(),
-            images.into(),
-            samplers.collect::<Vec<_>>().into(),
-            textures.collect::<Vec<_>>().into(),
+            Value::Array(views),
+            Value::Array(images),
+            Value::Array(samplers),
+            Value::Array(textures),
         ]
+    }
+}
+
+/// glTF object of `mat` for primitives with (`has_uvs`) or without texture coordinates. Blending is
+/// switched on when their vertex colours are see-through.
+fn material_for_primitives(
+    mat: &Material,
+    translucent_colors: bool,
+    has_uvs: bool,
+    used_extensions: &mut BTreeSet<&'static str>,
+    textures: &mut TextureTable,
+) -> serde_json::Value {
+    let mut obj = build_gltf_material(mat, used_extensions);
+    if translucent_colors && obj.get("alphaMode").is_none() {
+        obj["alphaMode"] = serde_json::json!("BLEND");
+    }
+    textures.attach(&mut obj, mat, has_uvs);
+    obj
+}
+
+/// Zero-pad the binary chunk to the 4-byte alignment glTF requires.
+#[inline]
+fn pad4(bin: &mut Vec<u8>) {
+    while bin.len() % 4 != 0 {
+        bin.push(0);
     }
 }
 
@@ -263,43 +294,21 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     }
 }
 
-#[inline]
+/// Unit-length `n`, or `fallback()` when `n` is too short or not finite, or the export up axis
+/// when neither can be normalized.
 fn normalize_f32_unit(n: [f32; 3], fallback: impl FnOnce() -> [f32; 3], yup: bool) -> [f32; 3] {
-    if n[0].is_finite() && n[1].is_finite() && n[2].is_finite() {
-        let l2 = (n[0] as f64) * (n[0] as f64)
-            + (n[1] as f64) * (n[1] as f64)
-            + (n[2] as f64) * (n[2] as f64);
-        if l2 > 1e-12 {
-            let inv = 1.0 / l2.sqrt();
-            return [
-                (n[0] as f64 * inv) as f32,
-                (n[1] as f64 * inv) as f32,
-                (n[2] as f64 * inv) as f32,
-            ];
-        }
+    fn unit(n: [f32; 3]) -> Option<[f32; 3]> {
+        let [x, y, z] = n.map(f64::from);
+        let len = (x * x + y * y + z * z).sqrt();
+        (len.is_finite() && len > 1e-6).then(|| [x, y, z].map(|c| (c / len) as f32))
     }
-    let fallback = fallback();
-    if fallback[0].is_finite() && fallback[1].is_finite() && fallback[2].is_finite() {
-        let l2 = (fallback[0] as f64) * (fallback[0] as f64)
-            + (fallback[1] as f64) * (fallback[1] as f64)
-            + (fallback[2] as f64) * (fallback[2] as f64);
-        if l2 > 1e-12 {
-            let inv = 1.0 / l2.sqrt();
-            return [
-                (fallback[0] as f64 * inv) as f32,
-                (fallback[1] as f64 * inv) as f32,
-                (fallback[2] as f64 * inv) as f32,
-            ];
-        }
-    }
-    if yup {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    }
+    let up = if yup { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    unit(n).or_else(|| unit(fallback())).unwrap_or(up)
 }
 
+/// One glTF primitive: the triangles of one material with their own compact vertex buffers.
 struct PackedGlbPrim {
+    /// Source material index (0 when the mesh has no materials).
     gid: usize,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -311,6 +320,13 @@ struct PackedGlbPrim {
     quad_tri_starts: Vec<u32>,
     bmin: [f32; 3],
     bmax: [f32; 3],
+}
+
+impl PackedGlbPrim {
+    /// 16-bit indices suffice. glTF reserves index 65535, so the last usable one is 65534.
+    fn fits_u16_indices(&self) -> bool {
+        self.positions.len() <= usize::from(u16::MAX)
+    }
 }
 
 impl PackedGlbPrim {
@@ -764,8 +780,19 @@ fn pack_weld_normal(n: [f32; 3]) -> u64 {
     q(n[0]) | (q(n[1]) << 16) | (q(n[2]) << 32)
 }
 
-/// Build per-material-group compacted, unconditionally welded triangle primitives with
-/// strictly unit-length normals for compact, engine-clean glTF 2.0 export.
+// Weld on the exact f32 position. A rounded grid can put two distinct corners in one
+// bucket, which collapses the thin triangle between them. `-0.0` welds with `0.0`.
+#[inline]
+fn weld_pos_bits(x: f32) -> i64 {
+    if x == 0.0 {
+        0
+    } else {
+        i64::from(x.to_bits())
+    }
+}
+
+/// Pack `mesh` into one glTF primitive per used material, in material order, welding corners
+/// that agree in position, normal, UV and colour.
 /// Positions are scaled by `scale` (`unit.meters_per_unit()`) to glTF metres.
 fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbPrim> {
     pack_glb_primitives_with_mode(mesh, yup, scale, false)
@@ -777,7 +804,6 @@ fn pack_glb_primitives_with_mode(
     scale: f64,
     by_corner: bool,
 ) -> Vec<PackedGlbPrim> {
-    let pos_quant = 1e6 / scale.clamp(1e-12, 1.0);
     let conv = |p: Vec3| -> [f32; 3] {
         if yup {
             [p.x as f32, p.z as f32, (-p.y) as f32]
@@ -893,9 +919,7 @@ fn pack_glb_primitives_with_mode(
             let mut emitted_for_face = 0u32;
             for &[ca, cb, cc] in tri_corners {
                 let fallback_n = || {
-                    let va = mesh.verts[f.verts[ca]];
-                    let vb = mesh.verts[f.verts[cb]];
-                    let vc = mesh.verts[f.verts[cc]];
+                    let [va, vb, vc] = [ca, cb, cc].map(|c| mesh.verts[f.verts[c]]);
                     let n = (vb - va).cross(vc - va).normalized();
                     conv(if n.len_sq() > 1e-18 {
                         n
@@ -922,11 +946,7 @@ fn pack_glb_primitives_with_mode(
                     let p = conv(v);
                     let n = normalize_f32_unit(conv(n_c), fallback_n, yup);
                     let key: PlainKey = (
-                        [
-                            (p[0] as f64 * pos_quant).round() as i64,
-                            (p[1] as f64 * pos_quant).round() as i64,
-                            (p[2] as f64 * pos_quant).round() as i64,
-                        ],
+                        p.map(weld_pos_bits),
                         pack_weld_normal(n),
                     );
                     if (keys.len() + 1) * 2 > slots.len() {
@@ -1028,6 +1048,7 @@ fn pack_glb_primitives_with_mode(
         h ^ (h >> 32)
     }
 
+    /// Buffers and weld table of one material's primitive while faces are visited.
     struct GroupBuilder {
         positions: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,
@@ -1036,8 +1057,6 @@ fn pack_glb_primitives_with_mode(
         indices: Vec<u32>,
         tri_surfaces: Vec<Option<crate::analytic::SurfaceRef>>,
         quad_tri_starts: Vec<u32>,
-        bmin: [f32; 3],
-        bmax: [f32; 3],
         keys: Vec<WeldKey>,
         slots: Vec<u32>,
         mask: usize,
@@ -1076,8 +1095,6 @@ fn pack_glb_primitives_with_mode(
                     Vec::new()
                 },
                 quad_tri_starts: Vec::with_capacity(n_quads),
-                bmin: [f32::INFINITY; 3],
-                bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
                 slots: vec![u32::MAX; cap],
                 mask: cap - 1,
@@ -1098,6 +1115,68 @@ fn pack_glb_primitives_with_mode(
             self.slots = new_slots;
             self.mask = new_mask;
         }
+
+        /// Index of the output vertex for `key`. The first corner with a key supplies its data.
+        #[inline]
+        fn weld(
+            &mut self,
+            key: WeldKey,
+            position: [f32; 3],
+            normal: [f32; 3],
+            uv: Option<[f32; 2]>,
+            color: Option<[u16; 4]>,
+        ) -> u32 {
+            if (self.keys.len() + 1) * 2 > self.slots.len() {
+                self.grow_table();
+            }
+            match self.find(&key) {
+                Ok(known) => known,
+                Err(free_slot) => {
+                    let added = self.keys.len() as u32;
+                    self.slots[free_slot] = added;
+                    self.uvs.extend(uv);
+                    self.colors.extend(color);
+                    self.normals.push(normal);
+                    self.positions.push(position);
+                    self.keys.push(key);
+                    added
+                }
+            }
+        }
+
+        /// The vertex that has `key`, or else the table slot where it belongs.
+        #[inline]
+        fn find(&self, key: &WeldKey) -> Result<u32, usize> {
+            let mut slot = hash_weld_key(key) as usize & self.mask;
+            loop {
+                match self.slots[slot] {
+                    u32::MAX => return Err(slot),
+                    known if self.keys[known as usize] == *key => return Ok(known),
+                    _ => slot = (slot + 1) & self.mask,
+                }
+            }
+        }
+
+        /// Lowest and highest coordinates of the positions.
+        fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+            let mut lowest = [f32::INFINITY; 3];
+            let mut highest = [f32::NEG_INFINITY; 3];
+            for position in &self.positions {
+                lowest = std::array::from_fn(|axis| lowest[axis].min(position[axis]));
+                highest = std::array::from_fn(|axis| highest[axis].max(position[axis]));
+            }
+            (lowest, highest)
+        }
+
+        /// Add a triangle unless welding collapsed it. Returns whether it was kept.
+        #[inline]
+        fn add_triangle(&mut self, [a, b, c]: [u32; 3]) -> bool {
+            let kept = a != b && b != c && c != a;
+            if kept {
+                self.indices.extend([a, b, c]);
+            }
+            kept
+        }
     }
 
     let mut groups: Vec<GroupBuilder> = (0..num_groups)
@@ -1112,22 +1191,6 @@ fn pack_glb_primitives_with_mode(
             )
         })
         .collect();
-
-    // With a single primitive and no corner attributes, the vertex and its
-    // shading normal determine the weld key. Keep an inline 2-slot LRU per
-    // source vertex (64 B = 1 cache line) so sharp-edge vertices shared by
-    // two faces (e.g. hole rims / box edges) hit directly without chasing
-    // into `corner_normals_flat`.
-    let mut last_weld: Vec<[(Vec3, u32); 2]> = if !by_corner
-        && num_groups == 1
-        && !group_has_uvs[0]
-        && !group_has_colors[0]
-        && mesh.verts.len() <= corner_normals_flat.len()
-    {
-        vec![[(Vec3::ZERO, u32::MAX); 2]; mesh.verts.len()]
-    } else {
-        Vec::new()
-    };
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let gid = if has_mats {
@@ -1164,9 +1227,7 @@ fn pack_glb_primitives_with_mode(
             // Most corners already have valid shading normals and explicit
             // or absent UVs. Compute geometry only for fallback and projection.
             let triangle_normal = || {
-                let va = mesh.verts[f.verts[ca]];
-                let vb = mesh.verts[f.verts[cb]];
-                let vc = mesh.verts[f.verts[cc]];
+                let [va, vb, vc] = [ca, cb, cc].map(|c| mesh.verts[f.verts[c]]);
                 (vb - va).cross(vc - va).normalized()
             };
             let fallback_n = || {
@@ -1185,7 +1246,7 @@ fn pack_glb_primitives_with_mode(
                     if tri.len_sq() > 1e-18 {
                         tri
                     } else {
-                        cn[ca]
+                        Vec3::Z
                     }
                 }
                 None => Vec3::ZERO,
@@ -1193,27 +1254,12 @@ fn pack_glb_primitives_with_mode(
             let mut tri_idx = [0u32; 3];
             for (slot, ci) in [ca, cb, cc].into_iter().enumerate() {
                 let vi = f.verts[ci];
-                if let Some(&[s0, s1]) = last_weld.get(vi) {
-                    let n_c = cn[ci];
-                    if s0.1 != u32::MAX && s0.0 == n_c {
-                        tri_idx[slot] = s0.1;
-                        continue;
-                    }
-                    if s1.1 != u32::MAX && s1.0 == n_c {
-                        tri_idx[slot] = s1.1;
-                        continue;
-                    }
-                }
                 let v = mesh.verts[vi] * scale;
                 let p = conv(v);
                 let n = normalize_f32_unit(conv(cn[ci]), fallback_n, yup);
                 let uv_opt = if emit_group_uvs {
                     let uv = if has_face_uvs {
-                        let u = f.uvs[ci];
-                        [
-                            if u[0].is_finite() { u[0] } else { 0.0 },
-                            if u[1].is_finite() { u[1] } else { 0.0 },
-                        ]
+                        f.uvs[ci].map(|c| if c.is_finite() { c } else { 0.0 })
                     } else if let Some((r_orig, r_ax, e1, e2)) = radial_frame {
                         let rel = v - r_orig;
                         let x_loc = rel.dot(e1);
@@ -1267,11 +1313,7 @@ fn pack_glb_primitives_with_mode(
                 let pos_key = if by_corner {
                     [fi as i64, ci as i64, 0]
                 } else {
-                    [
-                        (p[0] as f64 * pos_quant).round() as i64,
-                        (p[1] as f64 * pos_quant).round() as i64,
-                        (p[2] as f64 * pos_quant).round() as i64,
-                    ]
+                    p.map(weld_pos_bits)
                 };
                 let key = (
                     pos_key,
@@ -1279,49 +1321,9 @@ fn pack_glb_primitives_with_mode(
                     uv_key,
                     col_key,
                 );
-                if (grp.keys.len() + 1) * 2 > grp.slots.len() {
-                    grp.grow_table();
-                }
-                let mut pos = (hash_weld_key(&key) as usize) & grp.mask;
-                let idx = loop {
-                    let entry = grp.slots[pos];
-                    if entry == u32::MAX {
-                        let id = grp.positions.len() as u32;
-                        grp.slots[pos] = id;
-                        grp.keys.push(key);
-                        for (k, &coord) in p.iter().enumerate() {
-                            grp.bmin[k] = grp.bmin[k].min(coord);
-                            grp.bmax[k] = grp.bmax[k].max(coord);
-                        }
-                        grp.positions.push(p);
-                        grp.normals.push(n);
-                        if let Some(uv) = uv_opt {
-                            grp.uvs.push(uv);
-                        }
-                        if let Some(col) = col_opt {
-                            grp.colors.push(col);
-                        }
-                        break id;
-                    }
-                    if grp.keys[entry as usize] == key {
-                        break entry;
-                    }
-                    pos = (pos + 1) & grp.mask;
-                };
-                if let Some(entry) = last_weld.get_mut(vi) {
-                    // Invalid normals can use a triangle-dependent fallback.
-                    // Only reuse normals known to survive conversion to f32.
-                    let n_c = cn[ci];
-                    let len = n_c.len_sq();
-                    if (0.5..=1.5).contains(&len) {
-                        entry[1] = entry[0];
-                        entry[0] = (n_c, idx);
-                    }
-                }
-                tri_idx[slot] = idx;
+                tri_idx[slot] = grp.weld(key, p, n, uv_opt, col_opt);
             }
-            if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
-                grp.indices.extend_from_slice(&tri_idx);
+            if grp.add_triangle(tri_idx) {
                 if has_surfaces {
                     grp.tri_surfaces.push(face_surf);
                 }
@@ -1333,31 +1335,33 @@ fn pack_glb_primitives_with_mode(
         }
     }
 
-    groups
-        .into_iter()
-        .enumerate()
-        .filter(|(_, g)| !g.indices.is_empty() && !g.positions.is_empty())
-        .map(|(gid, g)| {
-            let tangents = if !g.uvs.is_empty() {
-                compute_group_tangents(&g.positions, &g.normals, &g.uvs, &g.indices, tm, yup, scale)
-            } else {
-                Vec::new()
-            };
-            PackedGlbPrim {
-                gid,
-                positions: g.positions,
-                normals: g.normals,
-                uvs: g.uvs,
-                tangents,
-                colors: g.colors,
-                indices: g.indices,
-                tri_surfaces: g.tri_surfaces,
-                quad_tri_starts: g.quad_tri_starts,
-                bmin: g.bmin,
-                bmax: g.bmax,
-            }
-        })
-        .collect()
+    let mut packed = Vec::with_capacity(groups.len());
+    for (gid, g) in groups.into_iter().enumerate() {
+        // A material may own no face, or only faces that collapsed.
+        if g.indices.is_empty() {
+            continue;
+        }
+        let tangents = if g.uvs.is_empty() {
+            Vec::new()
+        } else {
+            compute_group_tangents(&g.positions, &g.normals, &g.uvs, &g.indices, tm, yup, scale)
+        };
+        let (bmin, bmax) = g.bounds();
+        packed.push(PackedGlbPrim {
+            gid,
+            positions: g.positions,
+            normals: g.normals,
+            uvs: g.uvs,
+            tangents,
+            colors: g.colors,
+            indices: g.indices,
+            tri_surfaces: g.tri_surfaces,
+            quad_tri_starts: g.quad_tri_starts,
+            bmin,
+            bmax,
+        });
+    }
+    packed
 }
 
 /// Indexed triangle buffer for direct GPU/viewer upload (positions in mesh vertex order +
@@ -1482,14 +1486,13 @@ pub fn write_indexed_triangles_bytes(
     Ok(out)
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
-/// treating model coordinates as metres.
+/// Export a `PolyMesh` to binary glTF 2.0 (`.glb`) bytes, treating model coordinates as metres.
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     write_glb_bytes_with_unit(mesh, yup, Unit::Meter)
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes. glTF positions are defined in metres,
-/// so vertex positions are scaled from `unit` to metres (normals are unaffected).
+
+/// Export a `PolyMesh` authored in `unit` to binary glTF 2.0 (`.glb`) bytes in metres.
 pub fn write_glb_bytes_with_unit(
     mesh: &PolyMesh,
     yup: bool,
@@ -1599,6 +1602,106 @@ fn extend_le_u16_from_u32(bin: &mut Vec<u8>, indices: &[u32]) {
     }
 }
 
+/// Binary chunk of a GLB file and, as JSON text, the `bufferViews` and `accessors` that describe it.
+/// Every view holds exactly one accessor, so one index names both.
+#[derive(Default)]
+struct GlbBody {
+    bin: Vec<u8>,
+    views: String,
+    accessors: String,
+    len: usize,
+}
+
+impl GlbBody {
+    /// Describe everything in `bin` from `start` on. `format` holds the accessor fields that
+    /// follow `bufferView`.
+    fn describe(&mut self, start: usize, target: u32, format: std::fmt::Arguments<'_>) -> usize {
+        use std::fmt::Write as _;
+        let index = self.len;
+        let comma = if index == 0 { "" } else { "," };
+        let size = self.bin.len() - start;
+        let _ = write!(
+            self.views,
+            r#"{comma}{{"buffer":0,"byteOffset":{start},"byteLength":{size},"target":{target}}}"#
+        );
+        let _ = write!(self.accessors, r#"{comma}{{"bufferView":{index},{format}}}"#);
+        self.len += 1;
+        index
+    }
+
+    /// Append one float vector per vertex. `bounds` is the JSON of its `min` and `max`, if any.
+    fn float_attribute<const N: usize>(&mut self, items: &[[f32; N]], bounds: &str) -> usize {
+        let start = self.bin.len();
+        extend_le_f32_arrays(&mut self.bin, items);
+        let count = items.len();
+        self.describe(
+            start,
+            34962,
+            format_args!(r#""componentType":5126,"count":{count},"type":"VEC{N}"{bounds}"#),
+        )
+    }
+
+    fn color_attribute(&mut self, colors: &[[u16; 4]]) -> usize {
+        let start = self.bin.len();
+        extend_le_u16_arrays(&mut self.bin, colors);
+        let count = colors.len();
+        self.describe(
+            start,
+            34962,
+            format_args!(r#""componentType":5123,"normalized":true,"count":{count},"type":"VEC4""#),
+        )
+    }
+
+    fn triangle_indices(&mut self, prim: &PackedGlbPrim) -> usize {
+        let start = self.bin.len();
+        let component = if prim.fits_u16_indices() {
+            extend_le_u16_from_u32(&mut self.bin, &prim.indices);
+            5123
+        } else {
+            push_le_u32_slice(&mut self.bin, &prim.indices);
+            5125
+        };
+        let count = prim.indices.len();
+        self.describe(
+            start,
+            34963,
+            format_args!(r#""componentType":{component},"count":{count},"type":"SCALAR""#),
+        )
+    }
+
+    /// Write the buffers of `prim` and return its glTF object. `extras` is JSON text.
+    fn primitive(&mut self, prim: &PackedGlbPrim, material: Option<usize>, extras: &str) -> String {
+        pad4(&mut self.bin);
+        let vec3 = |[x, y, z]: [f32; 3]| format!("[{x},{y},{z}]");
+        let bounds = format!(r#","min":{},"max":{}"#, vec3(prim.bmin), vec3(prim.bmax));
+        let mut attributes = vec![
+            ("POSITION", self.float_attribute(&prim.positions, &bounds)),
+            ("NORMAL", self.float_attribute(&prim.normals, "")),
+        ];
+        if !prim.uvs.is_empty() {
+            attributes.push(("TEXCOORD_0", self.float_attribute(&prim.uvs, "")));
+        }
+        if !prim.tangents.is_empty() {
+            attributes.push(("TANGENT", self.float_attribute(&prim.tangents, "")));
+        }
+        if !prim.colors.is_empty() {
+            attributes.push(("COLOR_0", self.color_attribute(&prim.colors)));
+        }
+        let indices = self.triangle_indices(prim);
+        pad4(&mut self.bin);
+
+        let attributes: Vec<String> = attributes
+            .into_iter()
+            .map(|(semantic, accessor)| format!(r#""{semantic}":{accessor}"#))
+            .collect();
+        let material = material.map_or_else(String::new, |slot| format!(r#""material":{slot},"#));
+        format!(
+            r#"{{"attributes":{{{}}},"indices":{indices},{material}"mode":4{extras}}}"#,
+            attributes.join(",")
+        )
+    }
+}
+
 pub(crate) fn write_named_glb_bytes(
     mesh: &PolyMesh,
     yup: bool,
@@ -1613,252 +1716,70 @@ pub(crate) fn write_named_glb_bytes(
     }
     let (mesh_extras, prim_extras) = build_glb_topology_extras(mesh, &prims, yup, scale);
 
-    let est_bytes: usize = prims
+    let est_bin: usize = prims
         .iter()
         .map(|p| {
             p.positions.len() * if p.uvs.is_empty() { 24 } else { 32 } + p.indices.len() * 4 + 16
         })
         .sum();
-    let mut bin = Vec::with_capacity(est_bytes);
-    let mut bviews_json = String::new();
-    let mut accs_json = String::new();
-    let mut prims_json = String::new();
-    let mut bv_idx = 0usize;
-    let mut acc_idx = 0usize;
-
-    for (k, p) in prims.iter().enumerate() {
-        while (bin.len() & 3) != 0 {
-            bin.push(0);
-        }
-        let pos_off = bin.len();
-        extend_le_f32_arrays(&mut bin, &p.positions);
-        let pos_blen = p.positions.len() * 12;
-
-        let nrm_off = bin.len();
-        extend_le_f32_arrays(&mut bin, &p.normals);
-        let nrm_blen = p.normals.len() * 12;
-
-        let has_uvs = !p.uvs.is_empty();
-        let uv_slice = if has_uvs {
-            let uv_off = bin.len();
-            extend_le_f32_arrays(&mut bin, &p.uvs);
-            Some((uv_off, p.uvs.len() * 8))
-        } else {
-            None
-        };
-
-        let tan_slice = if !p.tangents.is_empty() {
-            let tan_off = bin.len();
-            extend_le_f32_arrays(&mut bin, &p.tangents);
-            Some((tan_off, p.tangents.len() * 16))
-        } else {
-            None
-        };
-
-        let col_slice = if !p.colors.is_empty() {
-            let col_off = bin.len();
-            extend_le_u16_arrays(&mut bin, &p.colors);
-            Some((col_off, p.colors.len() * 8))
-        } else {
-            None
-        };
-
-        let idx_off = bin.len();
-        let use_u16 = p.positions.len() < u16::MAX as usize;
-        let (idx_ctype, idx_blen) = if use_u16 {
-            extend_le_u16_from_u32(&mut bin, &p.indices);
-            (5123u32, p.indices.len() * 2)
-        } else {
-            #[cfg(target_endian = "little")]
-            {
-                // SAFETY: `u32` slice is tightly packed little-endian bytes with no padding.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        p.indices.as_ptr().cast::<u8>(),
-                        std::mem::size_of_val(p.indices.as_slice()),
-                    )
-                };
-                bin.extend_from_slice(bytes);
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                for &ix in &p.indices {
-                    bin.extend_from_slice(&ix.to_le_bytes());
-                }
-            }
-            (5125u32, p.indices.len() * 4)
-        };
-        while (bin.len() & 3) != 0 {
-            bin.push(0);
-        }
-
-        if k > 0 {
-            bviews_json.push(',');
-            accs_json.push(',');
-            prims_json.push(',');
-        }
-        let pos_bv = bv_idx;
-        let pos_acc = acc_idx;
-        let nrm_bv = bv_idx + 1;
-        let nrm_acc = acc_idx + 1;
-        bv_idx += 2;
-        acc_idx += 2;
-
-        bviews_json.push_str(&format!(
-            r#"{{"buffer":0,"byteOffset":{pos_off},"byteLength":{pos_blen},"target":34962}},{{"buffer":0,"byteOffset":{nrm_off},"byteLength":{nrm_blen},"target":34962}}"#
-        ));
-        accs_json.push_str(&format!(
-            r#"{{"bufferView":{pos_bv},"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":{nrm_bv},"componentType":5126,"count":{},"type":"VEC3"}}"#,
-            p.positions.len(),
-            p.bmin[0], p.bmin[1], p.bmin[2],
-            p.bmax[0], p.bmax[1], p.bmax[2],
-            p.normals.len(),
-        ));
-
-        let uv_acc_opt = if let Some((uv_off, uv_blen)) = uv_slice {
-            let uv_bv = bv_idx;
-            let uv_acc = acc_idx;
-            bv_idx += 1;
-            acc_idx += 1;
-            bviews_json.push_str(&format!(
-                r#",{{"buffer":0,"byteOffset":{uv_off},"byteLength":{uv_blen},"target":34962}}"#
-            ));
-            accs_json.push_str(&format!(
-                r#",{{"bufferView":{uv_bv},"componentType":5126,"count":{},"type":"VEC2"}}"#,
-                p.uvs.len(),
-            ));
-            Some(uv_acc)
-        } else {
-            None
-        };
-
-        let tan_acc_opt = if let Some((tan_off, tan_blen)) = tan_slice {
-            let tan_bv = bv_idx;
-            let tan_acc = acc_idx;
-            bv_idx += 1;
-            acc_idx += 1;
-            bviews_json.push_str(&format!(
-                r#",{{"buffer":0,"byteOffset":{tan_off},"byteLength":{tan_blen},"target":34962}}"#
-            ));
-            accs_json.push_str(&format!(
-                r#",{{"bufferView":{tan_bv},"componentType":5126,"count":{},"type":"VEC4"}}"#,
-                p.tangents.len(),
-            ));
-            Some(tan_acc)
-        } else {
-            None
-        };
-
-        let col_acc_opt = if let Some((col_off, col_blen)) = col_slice {
-            let col_bv = bv_idx;
-            let col_acc = acc_idx;
-            bv_idx += 1;
-            acc_idx += 1;
-            bviews_json.push_str(&format!(
-                r#",{{"buffer":0,"byteOffset":{col_off},"byteLength":{col_blen},"target":34962}}"#
-            ));
-            accs_json.push_str(&format!(
-                r#",{{"bufferView":{col_bv},"componentType":5123,"normalized":true,"count":{},"type":"VEC4"}}"#,
-                p.colors.len(),
-            ));
-            Some(col_acc)
-        } else {
-            None
-        };
-
-        let idx_bv = bv_idx;
-        let idx_acc = acc_idx;
-        bv_idx += 1;
-        acc_idx += 1;
-        bviews_json.push_str(&format!(
-            r#",{{"buffer":0,"byteOffset":{idx_off},"byteLength":{idx_blen},"target":34963}}"#
-        ));
-        accs_json.push_str(&format!(
-            r#",{{"bufferView":{idx_bv},"componentType":{idx_ctype},"count":{},"type":"SCALAR"}}"#,
-            p.indices.len(),
-        ));
-
-        let mut attrs = format!(r#"{{"POSITION":{pos_acc},"NORMAL":{nrm_acc}"#);
-        if let Some(uv_acc) = uv_acc_opt {
-            attrs.push_str(&format!(r#","TEXCOORD_0":{uv_acc}"#));
-        }
-        if let Some(tan_acc) = tan_acc_opt {
-            attrs.push_str(&format!(r#","TANGENT":{tan_acc}"#));
-        }
-        if let Some(col_acc) = col_acc_opt {
-            attrs.push_str(&format!(r#","COLOR_0":{col_acc}"#));
-        }
-        attrs.push('}');
-        let p_ext = match prim_extras.get(k).and_then(Option::as_ref) {
-            Some(ex) => format!(r#","extras":{ex}"#),
-            None => String::new(),
-        };
-        if has_mats {
-            prims_json.push_str(&format!(
-                r#"{{"attributes":{attrs},"indices":{idx_acc},"material":{},"mode":4{p_ext}}}"#,
-                p.gid
-            ));
-        } else if prim_has_translucent_vcolor(p) {
-            prims_json.push_str(&format!(
-                r#"{{"attributes":{attrs},"indices":{idx_acc},"material":0,"mode":4{p_ext}}}"#,
-            ));
-        } else {
-            prims_json.push_str(&format!(
-                r#"{{"attributes":{attrs},"indices":{idx_acc},"mode":4{p_ext}}}"#,
-            ));
-        }
-    }
-
-    let mesh_ext = match mesh_extras {
-        Some(ref ex) => format!(r#","extras":{ex}"#),
-        None => String::new(),
+    let extras_member = |extras: Option<&serde_json::Value>| {
+        extras.map_or_else(String::new, |value| format!(r#","extras":{value}"#))
     };
+    let mut body = GlbBody {
+        bin: Vec::with_capacity(est_bin),
+        ..GlbBody::default()
+    };
+    let prims_json: Vec<String> = prims
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let material = if has_mats {
+                Some(p.gid)
+            } else {
+                prim_has_translucent_vcolor(p).then_some(0)
+            };
+            let extras = extras_member(prim_extras.get(k).and_then(Option::as_ref));
+            body.primitive(p, material, &extras)
+        })
+        .collect();
+    let mesh_ext = extras_member(mesh_extras.as_ref());
 
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
-    let mut textures = GlbTextures::default();
-    let any_vcolor_blend = !has_mats && prims.iter().any(prim_has_translucent_vcolor);
-    let mats_json = if has_mats {
-        // A material samples its images only if every primitive drawn with it has TEXCOORD_0.
-        let mut gid_uvs: Vec<Option<bool>> = vec![None; mesh.materials.len()];
-        let mut gid_vcolor_blend: Vec<bool> = vec![false; mesh.materials.len()];
-        for p in &prims {
-            let e = &mut gid_uvs[p.gid];
-            *e = Some(e.unwrap_or(true) && !p.uvs.is_empty());
-            if prim_has_translucent_vcolor(p) {
-                gid_vcolor_blend[p.gid] = true;
-            }
+    let mut textures = TextureTable::default();
+    // Top-level members that describe materials, in file order.
+    let mut look: Vec<(&str, serde_json::Value)> = Vec::new();
+    if has_mats {
+        let slots = mesh.materials.iter().enumerate().map(|(gid, mat)| {
+            let mut users = prims.iter().filter(|p| p.gid == gid).peekable();
+            // Images are kept only for materials whose primitives can all sample them.
+            let has_uvs = users.peek().is_some() && users.clone().all(|p| !p.uvs.is_empty());
+            let translucent_colors = users.any(prim_has_translucent_vcolor);
+            material_for_primitives(
+                mat,
+                translucent_colors,
+                has_uvs,
+                &mut used_extensions,
+                &mut textures,
+            )
+        });
+        look.push(("materials", slots.collect()));
+    } else if prims.iter().any(prim_has_translucent_vcolor) {
+        look.push(("materials", serde_json::json!([build_vcolor_blend_material()])));
+    }
+    if !textures.images.is_empty() {
+        let [views, images, samplers, texs] = textures.write(&mut body.bin, body.len);
+        for view in views.as_array().into_iter().flatten() {
+            body.views.push_str(&format!(",{view}"));
         }
-        let mats: Vec<serde_json::Value> = mesh
-            .materials
-            .iter()
-            .zip(&gid_uvs)
-            .zip(&gid_vcolor_blend)
-            .map(|((mat, uvs), &vcolor_blend)| {
-                let mut obj = build_gltf_material(mat, &mut used_extensions);
-                if vcolor_blend && obj.get("alphaMode").is_none() {
-                    obj["alphaMode"] = serde_json::json!("BLEND");
-                }
-                textures.attach(&mut obj, mat, uvs.unwrap_or(false));
-                obj
-            })
-            .collect();
-        let mut json = format!(r#","materials":{}"#, serde_json::Value::Array(mats));
-        if !textures.images.is_empty() {
-            let [views, images, samplers, texs] = textures.write(&mut bin, bv_idx);
-            for v in views.as_array().into_iter().flatten() {
-                bviews_json.push_str(&format!(",{v}"));
-            }
-            json.push_str(&format!(r#","images":{images},"textures":{texs}"#));
-            if !textures.samplers.is_empty() {
-                json.push_str(&format!(r#","samplers":{samplers}"#));
-            }
+        look.extend([("images", images), ("textures", texs)]);
+        if !textures.samplers.is_empty() {
+            look.push(("samplers", samplers));
         }
-        json
-    } else if any_vcolor_blend {
-        format!(r#","materials":[{}]"#, build_vcolor_blend_material())
-    } else {
-        String::new()
-    };
+    }
+    let mats_json: String = look
+        .iter()
+        .map(|(member, value)| format!(r#","{member}":{value}"#))
+        .collect();
     let exts_json = if used_extensions.is_empty() {
         String::new()
     } else {
@@ -1892,17 +1813,18 @@ pub(crate) fn write_named_glb_bytes(
             ),
         )
     };
+    let GlbBody { bin, views, accessors, .. } = body;
     let mut json_bytes = format!(
         r#"{{"asset":{{"version":"2.0","generator":"sculta-core 0.4","extras":{{"sculta_yup":{}{}}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":{name_json}{}}}],"meshes":[{{"name":{name_json},"primitives":[{}]{mesh_ext}}}]{}{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
         yup_flag,
         asset_decals_json,
         node_extras_json,
-        prims_json,
+        prims_json.join(","),
         mats_json,
         exts_json,
         bin.len(),
-        bviews_json,
-        accs_json,
+        views,
+        accessors,
     )
     .into_bytes();
     while json_bytes.len() % 4 != 0 {
@@ -1928,6 +1850,7 @@ pub(crate) fn write_named_glb_bytes(
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing.
 /// Multiple nodes referencing the same `Arc<PolyMesh>` share a single glTF mesh buffer.
+/// Node translations and positions are taken to be in metres.
 pub fn write_scene_glb_bytes(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
@@ -1935,7 +1858,7 @@ pub fn write_scene_glb_bytes(
     write_scene_glb_bytes_with_unit(nodes, yup, Unit::Meter)
 }
 
-/// Multi-node glTF export with positions and node translations scaled from `unit` to metres.
+/// Export a multi-object named scene authored in `unit` to binary glTF 2.0 (`.glb`) in metres.
 /// Automatically runs O(V) structural/geometric deduplication (`deduplicate_scene_nodes`) so
 /// translated, rotated, or scaled copies share a single glTF mesh buffer.
 pub fn write_scene_glb_bytes_with_unit(
@@ -2071,7 +1994,7 @@ pub(crate) fn write_grouped_scene_glb(
     let mut accessors: Vec<GlbAccessor> = Vec::with_capacity(prototypes.len() * 4);
     let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
     let mut mat_dedup: HashMap<String, usize> = HashMap::new();
-    let mut textures = GlbTextures::default();
+    let mut textures = TextureTable::default();
     let mut used_extensions: BTreeSet<&'static str> = BTreeSet::new();
     let mut gltf_meshes: Vec<GlbMesh<'_>> = Vec::with_capacity(prototypes.len());
     let mut proto_to_gltf_mesh: Vec<Option<usize>> = vec![None; prototypes.len()];
@@ -2129,9 +2052,7 @@ pub(crate) fn write_grouped_scene_glb(
             .sum();
         bin.reserve(est_bin);
         for (p_idx, p) in packed.iter().enumerate() {
-            while (bin.len() & 3) != 0 {
-                bin.push(0);
-            }
+            pad4(&mut bin);
             let pos_off = bin.len();
             push_le_f32_arrays(&mut bin, &p.positions);
             let pos_bv = bviews.len();
@@ -2236,17 +2157,15 @@ pub(crate) fn write_grouped_scene_glb(
             };
 
             let ioff = bin.len();
-            let use_u16 = p.positions.len() < u16::MAX as usize;
-            let (ictype, iblen) = if use_u16 {
+            let ictype = if p.fits_u16_indices() {
                 extend_le_u16_from_u32(&mut bin, &p.indices);
-                (5123u32, p.indices.len() * 2)
+                5123
             } else {
                 push_le_u32_slice(&mut bin, &p.indices);
-                (5125u32, p.indices.len() * 4)
+                5125
             };
-            while (bin.len() & 3) != 0 {
-                bin.push(0);
-            }
+            let iblen = bin.len() - ioff;
+            pad4(&mut bin);
             let ibv = bviews.len();
             bviews.push(GlbBufferView {
                 byte_offset: ioff,
@@ -2266,19 +2185,22 @@ pub(crate) fn write_grouped_scene_glb(
             let vcolor_blend = prim_has_translucent_vcolor(p);
             let material = if has_mats {
                 let mat = &mesh.materials[p.gid];
-                let mut obj = build_gltf_material(mat, &mut used_extensions);
-                if vcolor_blend && obj.get("alphaMode").is_none() {
-                    obj["alphaMode"] = serde_json::json!("BLEND");
-                }
-                textures.attach(&mut obj, mat, !p.uvs.is_empty());
-                // Same factors but different alpha mode or images (or none) must stay separate materials.
-                let key = format!(
-                    "{}:{}:{}:{}",
-                    gltf_material_dedup_key(mat),
-                    obj["alphaMode"],
-                    obj["pbrMetallicRoughness"]["baseColorTexture"],
-                    obj["emissiveTexture"]
+                let obj = material_for_primitives(
+                    mat,
+                    vcolor_blend,
+                    !p.uvs.is_empty(),
+                    &mut used_extensions,
+                    &mut textures,
                 );
+                // The same material can be written with another alpha mode or without its images,
+                // and then needs a slot of its own.
+                let variant = [
+                    "/alphaMode",
+                    "/pbrMetallicRoughness/baseColorTexture",
+                    "/emissiveTexture",
+                ]
+                .map(|path| obj.pointer(path));
+                let key = format!("{} {variant:?}", gltf_material_dedup_key(mat));
                 let mslot = *mat_dedup.entry(key).or_insert_with(|| {
                     let idx = gltf_materials.len();
                     gltf_materials.push(obj);
@@ -2584,9 +2506,7 @@ pub(crate) fn write_grouped_scene_glb(
                         let any_rot = gtrs_list.iter().any(|t| t.has_rotation());
                         let any_scale = gtrs_list.iter().any(|t| t.has_scale());
 
-                        while (bin.len() & 3) != 0 {
-                            bin.push(0);
-                        }
+                        pad4(&mut bin);
                         let t_off = bin.len();
                         for t in &gtrs_list {
                             for c in t.translation {
@@ -2706,14 +2626,13 @@ pub(crate) fn write_grouped_scene_glb(
         return Err("scene had no non-empty meshes to export".into());
     }
     let mut extra_bviews: Vec<serde_json::Value> = Vec::new();
-    let texture_json = (!textures.images.is_empty()).then(|| {
+    let mut texture_json = None;
+    if !textures.images.is_empty() {
         let [views, images, samplers, texs] = textures.write(&mut bin, bviews.len());
         extra_bviews.extend(views.as_array().into_iter().flatten().cloned());
-        (images, samplers, texs)
-    });
-    while bin.len() % 4 != 0 {
-        bin.push(0);
+        texture_json = Some((images, samplers, texs));
     }
+    pad4(&mut bin);
     if used_gpu_instancing {
         used_extensions.insert("EXT_mesh_gpu_instancing");
     }
@@ -2985,11 +2904,12 @@ pub(crate) fn write_grouped_scene_glb(
 /// optional explicit `TEXCOORD_0` UVs (omitted when no UVs exist so smooth `(POSITION, NORMAL)` vertices weld cleanly),
 /// and optional per-face PBR `materials`.
 /// Note: `yup = true` emits glTF 2.0 spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
+/// Model coordinates are taken to be metres.
 pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> {
     write_glb_with_unit(mesh, path, yup, Unit::Meter)
 }
 
-/// Write a `.glb` file, scaling positions from `unit` to glTF metres.
+/// [`write_glb`] for a mesh authored in `unit`; positions are converted to metres.
 pub fn write_glb_with_unit(
     mesh: &PolyMesh,
     path: &Path,
@@ -2999,6 +2919,14 @@ pub fn write_glb_with_unit(
     write_named_glb(mesh, path, yup, unit, "sculta_mesh")
 }
 
+/// Write `bytes` to a new file at `path`, or over the one that is there.
+pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    File::create(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?
+        .write_all(bytes)
+        .map_err(|e| e.to_string())
+}
+
 fn write_named_glb(
     mesh: &PolyMesh,
     path: &Path,
@@ -3006,11 +2934,7 @@ fn write_named_glb(
     unit: Unit,
     name: &str,
 ) -> Result<(), String> {
-    let bytes = write_named_glb_bytes(mesh, yup, unit, name)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    save_file(path, &write_named_glb_bytes(mesh, yup, unit, name)?)
 }
 
 const DEC2: &[u8; 200] = b"\
@@ -3480,10 +3404,7 @@ fn write_obj_mesh_records(
             for ci in 0..f.verts.len() {
                 let uv = if use_f_uv {
                     let u = f.uvs.get(ci).copied().unwrap_or([0.0, 0.0]);
-                    [
-                        if u[0].is_finite() { u[0] } else { 0.0 },
-                        if u[1].is_finite() { u[1] } else { 0.0 },
-                    ]
+                    u.map(|c| if c.is_finite() { c } else { 0.0 })
                 } else {
                     [0.0, 0.0]
                 };
@@ -3646,11 +3567,7 @@ pub fn write_scene_obj_bytes_with_yup(
 }
 
 pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
-    let bytes = write_obj_bytes(mesh)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    save_file(path, &write_obj_bytes(mesh)?)
 }
 
 #[inline]
@@ -3745,14 +3662,10 @@ pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
 }
 
 pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
-    let bytes = write_stl_binary_bytes(mesh)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    save_file(path, &write_stl_binary_bytes(mesh)?)
 }
 
-/// Export a PolyMesh to 3MF bytes, declaring model coordinates as metres.
+/// Export a `PolyMesh` to 3MF bytes, treating model coordinates as metres.
 pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     write_3mf_bytes_with_unit(mesh, Unit::Meter)
 }
@@ -4096,12 +4009,13 @@ fn push_3mf_mesh(out: &mut Vec<u8>, mesh: &PolyMesh) {
 }
 
 /// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
-/// Vertices are written in model units and `model/@unit` declares `unit`, so slicers and CAD
-/// tools interpret the coordinates at the right physical size.
+/// The model declares `unit` and keeps its coordinates unscaled. Curved faces get finer facets
+/// where they need them (see [`crate::print_facets`]).
 pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
     }
+    let mesh = &*refine_curved_facets(mesh, unit.meters_per_unit() * 1000.0);
     let est_tris: usize = mesh
         .faces
         .iter()
@@ -4126,10 +4040,10 @@ pub fn write_scene_3mf_bytes_with_unit(
     parts: &[(&str, &PolyMesh)],
     unit: Unit,
 ) -> Result<Vec<u8>, String> {
-    let non_empty: Vec<(&str, &PolyMesh)> = parts
+    let non_empty: Vec<(&str, Cow<'_, PolyMesh>)> = parts
         .iter()
-        .copied()
         .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .map(|&(name, m)| (name, refine_curved_facets(m, unit.meters_per_unit() * 1000.0)))
         .collect();
     if non_empty.is_empty() {
         return Err("cannot export empty scene to 3MF".into());
@@ -4151,7 +4065,7 @@ pub fn write_scene_3mf_bytes_with_unit(
         model.extend_from_slice(
             br#"" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>"#,
         );
-        for (idx, &(name, mesh)) in non_empty.iter().enumerate() {
+        for (idx, (name, mesh)) in non_empty.iter().enumerate() {
             let oid = idx + 1;
             model.extend_from_slice(br#"<object id=""#);
             push_usize(model, oid);
@@ -4172,46 +4086,47 @@ pub fn write_scene_3mf_bytes_with_unit(
 }
 
 /// Export a PolyMesh to 3MF (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates).
+/// Model coordinates are taken to be metres.
 pub fn write_3mf(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     write_3mf_with_unit(mesh, path, Unit::Meter)
 }
 
-/// Export a PolyMesh to a 3MF file declaring `unit`.
+/// [`write_3mf`] for a mesh authored in `unit`.
 pub fn write_3mf_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
-    let zip = write_3mf_bytes_with_unit(mesh, unit)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&zip).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    save_file(path, &write_3mf_bytes_with_unit(mesh, unit)?)
 }
 
 /// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) bytes (watertight planar-face solid;
 /// no analytic cylindrical/NURBS surfaces).
+/// Model coordinates are taken to be metres.
 pub fn write_step_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     write_step_bytes_with_unit(mesh, Unit::Meter)
 }
 
-/// STEP `#9` LENGTH_UNIT entity (plus helper entities `#14..#17` for non-SI units such as inches).
-/// Metric units use `SI_UNIT` with an SI prefix; imperial units use `CONVERSION_BASED_UNIT`
-/// defined against millimetres.
-fn step_length_unit_entities(unit: Unit) -> String {
-    let si = |prefix: &str| format!("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT({prefix},.METRE.));\n");
-    let imperial = |name: &str, mm: &str| {
-        format!(
-            "#9=(CONVERSION_BASED_UNIT('{name}',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n\
-             #14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({mm}),#16);\n\
-             #15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n\
-             #16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
-        )
+/// STEP entities that declare the file's length unit, one per line. The unit itself is `#9`. Inch
+/// and foot are defined through millimetres, which takes the extra entities `#14` to `#16`.
+fn step_length_unit(unit: Unit) -> String {
+    let si = |prefix: &str| format!("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT({prefix},.METRE.))");
+    let converted = |name: &str, millimetres: f64| {
+        vec![
+            (9, format!("(CONVERSION_BASED_UNIT('{name}',#14)LENGTH_UNIT()NAMED_UNIT(#15))")),
+            (14, format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({millimetres}),#16)")),
+            (15, "DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)".to_string()),
+            (16, si(".MILLI.")),
+        ]
     };
-    match unit {
-        Unit::Meter => si("$"),
-        Unit::Centimeter => si(".CENTI."),
-        Unit::Millimeter => si(".MILLI."),
-        Unit::Micrometer => si(".MICRO."),
-        Unit::Inch => imperial("INCH", "25.4"),
-        Unit::Foot => imperial("FOOT", "304.8"),
-    }
+    let entities = match unit {
+        Unit::Meter => vec![(9, si("$"))],
+        Unit::Centimeter => vec![(9, si(".CENTI."))],
+        Unit::Millimeter => vec![(9, si(".MILLI."))],
+        Unit::Micrometer => vec![(9, si(".MICRO."))],
+        Unit::Inch => converted("INCH", 25.4),
+        Unit::Foot => converted("FOOT", 304.8),
+    };
+    entities
+        .into_iter()
+        .map(|(id, body)| format!("#{id}={body};\n"))
+        .collect()
 }
 
 fn step_escape_str(s: &str) -> std::borrow::Cow<'_, str> {
@@ -4968,7 +4883,7 @@ pub fn write_grouped_scene_step_bytes_with_unit(
          #7=PRODUCT_DEFINITION('design','',#5,#6);\n\
          #8=PRODUCT_DEFINITION_SHAPE('','',#7);\n",
     );
-    s.push_str(&step_length_unit_entities(unit));
+    s.push_str(&step_length_unit(unit));
     {
         use std::fmt::Write as _;
         let _ = write!(
@@ -4977,7 +4892,7 @@ pub fn write_grouped_scene_step_bytes_with_unit(
              #11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n\
              #12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({:.6E}),#9,'distance_accuracy_value','');\n\
              #13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n",
-            1e-6 / unit.meters_per_unit()
+            1e-6 / unit.meters_per_unit(),
         );
     }
 
@@ -5445,8 +5360,7 @@ pub fn write_grouped_scene_step_bytes_with_unit(
 
 /// Export a PolyMesh to analytic B-Rep STEP (AP214), falling back to planar-face STEP on
 /// untagged or non-manifold meshes. Coordinates are written in model units and the
-/// geometric context declares `unit` as its length unit. The 1e-6 m distance accuracy is
-/// converted into model units so it stays physically constant.
+/// file declares `unit`.
 pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to STEP".into());
@@ -5455,34 +5369,27 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: Unit) -> Result<Vec<u8>
 }
 
 /// Export a PolyMesh to ISO 10303-21 STEP (AP214) analytic B-Rep manifold solid (`.step` / `.stp`).
+/// Model coordinates are taken to be metres.
 pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     write_step_with_unit(mesh, path, Unit::Meter)
 }
 
 /// Export a PolyMesh to an analytic B-Rep STEP file declaring `unit`.
 pub fn write_step_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
-    let bytes = write_step_bytes_with_unit(mesh, unit)?;
-    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = BufWriter::new(f);
-    w.write_all(&bytes).map_err(|e| e.to_string())?;
-    w.flush().map_err(|e| e.to_string())
+    save_file(path, &write_step_bytes_with_unit(mesh, unit)?)
 }
 
-/// Known unsupported export requests, mapped to the closest format this build can write.
-///
-/// `.fbx` is the common DCC and game-engine ask: the documented route is to write `.glb`
-/// and convert it in Blender or another DCC tool, so the error names that route.
-const EXPORT_ROUTES: &[(&str, &str)] = &[
-    ("3ds", "glb"),
-    ("blend", "glb"),
-    ("fbx", "glb"),
-    ("usd", "usda"),
-    ("vrml", "wrl"),
-];
+/// Format to export instead of `ext` when a converter or a new file name does the rest.
+fn stand_in_format(ext: &str) -> Option<&'static str> {
+    match ext {
+        "vrml" => Some("wrl"),
+        "usd" => Some("usda"),
+        "blend" | "fbx" | "3ds" => Some("glb"),
+        _ => None,
+    }
+}
 
-/// Build the error for an export extension this build cannot write.
-///
-/// Suggest a known route or a close spelling, keeping the list specific to the caller.
+/// Error text for an extension outside `supported`, naming the nearest format when there is one.
 pub(crate) fn unsupported_export_extension(kind: &str, ext: &str, supported: &[&str]) -> String {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let list = supported.join(", .");
@@ -5496,9 +5403,10 @@ pub(crate) fn unsupported_export_extension(kind: &str, ext: &str, supported: &[&
     msg
 }
 
+/// Suggest a known route or a close spelling, keeping the list specific to the caller.
 fn closest_export_extension<'a>(ext: &str, supported: &[&'a str]) -> Option<&'a str> {
-    if let Some((_, wanted)) = EXPORT_ROUTES.iter().find(|(from, _)| *from == ext) {
-        return supported.iter().copied().find(|s| s == wanted);
+    if let Some(wanted) = stand_in_format(ext) {
+        return supported.iter().copied().find(|s| *s == wanted);
     }
     // Only suggest a spelling correction when one unique extension is a single edit away.
     let mut matches = supported.iter().copied().filter(|s| one_edit_apart(ext, s));
@@ -5568,13 +5476,14 @@ pub fn write_off(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 
 /// Export by extension string (`glb`, `gltf`, `obj`, `stl`, `3mf`, `ply`, `off`, `step`, `stp`)
 /// into memory bytes, treating model coordinates as metres.
+/// The other formats of [`export_mesh_bytes_with_unit`] are accepted too.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     export_mesh_bytes_with_unit(mesh, ext, Unit::Meter)
 }
 
 /// Export by extension string into memory bytes for a model authored in `unit`.
 ///
-/// - `3mf` / `step` / `stp`: coordinates are kept in model units and the unit is declared in the file.
+/// - `3mf` / `step` / `stp`: the file declares `unit`; coordinates are not scaled.
 /// - `glb` / `gltf`: glTF is defined in metres, so positions are scaled from `unit` to metres.
 /// - `obj` / `stl` / `ply` / `off`: no unit field exists; coordinates are written in model units.
 pub fn export_mesh_bytes_with_unit(
@@ -6022,7 +5931,7 @@ pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 }
 
 /// Export a mesh by any supported extension for a model authored in `unit`
-/// (see [`export_mesh_bytes_with_unit`] for per-format behaviour).
+/// (see [`export_mesh_bytes_with_unit`] for how each format carries the unit).
 pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: Unit) -> Result<(), String> {
     export_mesh_with_name(mesh, path, unit, "sculta_mesh")
 }
@@ -6096,6 +6005,41 @@ pub(crate) fn export_mesh_with_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_and_general_glb_packing_agree_bit_for_bit() {
+        use crate::boolean::{boolean_op, BoolOp};
+        use crate::primitives::{make_box, make_cylinder, make_sphere};
+        let drill = make_cylinder(0.3, 2.0, 24, 2);
+        let drilled = boolean_op(&make_box(2.0, 1.0, 0.5, 1), &drill, BoolOp::Difference, None, 3)
+            .expect("drilled plate");
+        let mut sliver = make_box(1.0, 1.0, 1.0, 4);
+        let mid = sliver.add_vert((sliver.verts[0] + sliver.verts[1]) * 0.5);
+        sliver.add_face(smallvec::smallvec![0, mid, 1], 5, None);
+        for base in [drilled, sliver, make_sphere(1.0, 24, 16, 6)] {
+            for smooth in [None, Some(35.0)] {
+                for (yup, scale) in [(true, 1.0), (true, 0.001), (false, 0.0254)] {
+                    let mut plain = base.clone();
+                    plain.smooth_angle_deg = smooth;
+                    plain.materials = vec![Material::default()];
+                    // A second material that no face uses switches the plain path off.
+                    let mut general = plain.clone();
+                    general.materials.push(Material { name: "unused".into(), ..Default::default() });
+
+                    let a = pack_glb_primitives(&plain, yup, scale);
+                    let b = pack_glb_primitives(&general, yup, scale);
+                    assert_eq!((a.len(), b.len()), (1, 1));
+                    let bits = |v: &[[f32; 3]]| v.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+                    assert_eq!(bits(&a[0].positions), bits(&b[0].positions));
+                    assert_eq!(bits(&a[0].normals), bits(&b[0].normals));
+                    assert_eq!(bits(&[a[0].bmin, a[0].bmax]), bits(&[b[0].bmin, b[0].bmax]));
+                    assert_eq!(a[0].indices, b[0].indices);
+                    assert_eq!(a[0].tri_surfaces, b[0].tri_surfaces);
+                    assert_eq!(a[0].quad_tri_starts, b[0].quad_tri_starts);
+                }
+            }
+        }
+    }
 
     #[test]
     fn push_usize_matches_display() {
@@ -6525,6 +6469,26 @@ mod tests {
             out.clear();
             push_fixed10_str(&mut out, v);
             assert_eq!(out, format!("{v:.10}"), "iter {i} v={v:?}");
+        }
+    }
+
+    #[test]
+    fn glb_weld_keeps_triangles_thinner_than_a_micrometer() {
+        // Two corners 0.14 micrometers apart, first without UVs (plain path), then with UVs.
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::new(0.001, 0.0, 0.0),
+            Vec3::new(0.001, 0.000_000_14, 0.0),
+            Vec3::new(0.003, 0.0, 0.0),
+        ];
+        mesh.add_face(vec![0, 1, 2], 1, None);
+        for with_uvs in [false, true] {
+            if with_uvs {
+                mesh.faces[0].uvs = vec![[0.0, 0.0]; 3];
+            }
+            let prims = pack_glb_primitives(&mesh, true, 1.0);
+            assert_eq!(prims[0].indices.len(), 3, "with_uvs={with_uvs}");
+            assert_eq!(prims[0].positions.len(), 3, "with_uvs={with_uvs}");
         }
     }
 

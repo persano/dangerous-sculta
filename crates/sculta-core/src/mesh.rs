@@ -1,7 +1,6 @@
 //! Polyhedral B-Rep mesh with double-precision vertices, half-edge adjacency queries,
 //! persistent topological lineage, and semantic face tags.
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
@@ -20,15 +19,16 @@ fn newell_edge(a: Vec3, b: Vec3) -> Vec3 {
     )
 }
 
-/// A glTF image kept as its encoded PNG or JPEG bytes (never decoded), with the sampler it was
-/// read with. Clones share the bytes.
+/// An encoded PNG or JPEG image carried unchanged from import to export. It is never decoded.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Texture {
+    /// Image name; may be empty.
     pub name: String,
-    /// `image/png` or `image/jpeg`, the two image formats glTF 2.0 core allows.
+    /// `image/png` or `image/jpeg`.
     pub mime: &'static str,
+    /// The encoded file. Clones share it.
     pub data: Arc<[u8]>,
-    /// glTF sampler `[magFilter, minFilter, wrapS, wrapT]`; `0` means the field is not set.
+    /// glTF `magFilter`, `minFilter`, `wrapS`, `wrapT`; 0 leaves one unset.
     pub sampler: [u16; 4],
 }
 
@@ -274,10 +274,10 @@ pub struct Material {
     /// Render both sides of faces (emits glTF `doubleSided: true`).
     #[serde(default)]
     pub double_sided: bool,
-    /// glTF `baseColorTexture`, sampled with the faces' `uvs` (`TEXCOORD_0`).
+    /// Base-colour image, multiplied with `color`. Kept in memory only.
     #[serde(skip)]
     pub base_color_tex: Option<Texture>,
-    /// glTF `emissiveTexture`, sampled with the faces' `uvs` (`TEXCOORD_0`).
+    /// Emissive image, multiplied with `emissive`. Kept in memory only.
     #[serde(skip)]
     pub emissive_tex: Option<Texture>,
 }
@@ -709,16 +709,18 @@ pub struct EdgeAdjacency {
     pub directed_counts: HashMap<(usize, usize), usize>,
 }
 
-/// Open-surface topological diagnostics computed by [`EdgeAdjacency::surface_report`] (#904).
+/// Edge and vertex defects of an indexed surface, as counted by [`EdgeAdjacency::surface_report`].
+///
+/// A closed, consistently wound 2-manifold has zero counts and an empty list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurfaceReport {
-    /// Number of undirected edges with exactly 1 incident face.
+    /// Edges with exactly one incident face.
     pub boundary_edges: usize,
-    /// Number of undirected edges with 2 incident faces traversing the edge in the same direction.
+    /// Edges with two incident faces that do not run along it in opposite directions.
     pub inconsistent_edges: usize,
-    /// Number of undirected edges with 3 or more incident faces.
+    /// Edges with three or more incident faces.
     pub overused_edges: usize,
-    /// Sorted vertex indices whose incident faces split into 2 or more edge-disconnected fans.
+    /// Vertices whose faces form several groups not joined by any shared edge, ascending.
     pub disconnected_fans: Vec<usize>,
 }
 
@@ -747,159 +749,140 @@ impl EdgeAdjacency {
         }
     }
 
-    /// Count boundary, winding-conflicting, and overused edges and locate vertices whose incident
-    /// faces form disconnected fans (pinch vertices) (#904).
+    /// Count boundary, inconsistent and overused edges, and list the vertices where separate
+    /// fans of faces touch.
+    ///
+    /// Two faces at a vertex are in one fan when a chain of faces joins them, each sharing with
+    /// the next an edge that ends at that vertex. Overused edges join faces like any other.
+    /// Fails only if the two public tables contradict each other.
     pub fn surface_report(&self) -> Result<SurfaceReport, String> {
-        let mut boundary_edges = 0usize;
-        let mut inconsistent_edges = 0usize;
-        let mut overused_edges = 0usize;
-
-        // Assign each `(vertex, face)` incidence a compact `u32` corner ID and union faces
-        // sharing an undirected edge incident to `vertex`.
-        let mut vf_to_id: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut vert_corners: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-        let mut parent: Vec<u32> = Vec::new();
-
-        let register = |v: usize,
-                        fi: usize,
-                        vf_to_id: &mut HashMap<(usize, usize), u32>,
-                        vert_corners: &mut BTreeMap<usize, Vec<u32>>,
-                        parent: &mut Vec<u32>|
-         -> Result<u32, String> {
-            if let Some(&id) = vf_to_id.get(&(v, fi)) {
-                return Ok(id);
-            }
-            let id = u32::try_from(parent.len())
-                .map_err(|_| "surface_report: corner count exceeds u32::MAX".to_string())?;
-            parent.push(id);
-            vf_to_id.insert((v, fi), id);
-            vert_corners.entry(v).or_default().push(id);
-            Ok(id)
+        let uses = |u: usize, v: usize| self.directed_counts.get(&(u, v)).copied().unwrap_or(0);
+        let mut report = SurfaceReport {
+            boundary_edges: 0,
+            inconsistent_edges: 0,
+            overused_edges: 0,
+            disconnected_fans: Vec::new(),
         };
-
-        fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
-            while parent[x as usize] != x {
-                let p = parent[x as usize];
-                parent[x as usize] = parent[p as usize];
-                x = p;
+        // One (vertex, face, face) link per edge end and incident face. The first link of an edge
+        // pairs a face with itself, which registers the faces of boundary edges as well.
+        let mut links: Vec<(usize, usize, usize)> = Vec::with_capacity(self.edge_faces.len() * 4);
+        for (&(u, v), around) in &self.edge_faces {
+            let (forward, backward) = (uses(u, v), uses(v, u));
+            if around.is_empty() || forward + backward != around.len() {
+                return Err(format!(
+                    "surface_report: edge ({u}, {v}) lists {} faces but {} directed uses",
+                    around.len(),
+                    forward + backward
+                ));
             }
-            x
-        }
-
-        fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
-            let ra = dsu_find(parent, a);
-            let rb = dsu_find(parent, b);
-            if ra != rb {
-                if ra < rb {
-                    parent[rb as usize] = ra;
-                } else {
-                    parent[ra as usize] = rb;
-                }
+            match around.len() {
+                1 => report.boundary_edges += 1,
+                2 if forward != 1 => report.inconsistent_edges += 1,
+                2 => {}
+                _ => report.overused_edges += 1,
             }
-        }
-
-        for (&(u, v), faces) in &self.edge_faces {
-            match faces.len() {
-                0 => continue,
-                1 => boundary_edges += 1,
-                2 => {
-                    let fwd = self.directed_counts.get(&(u, v)).copied().unwrap_or(0);
-                    let rev = self.directed_counts.get(&(v, u)).copied().unwrap_or(0);
-                    if !(fwd == 1 && rev == 1) {
-                        inconsistent_edges += 1;
-                    }
-                }
-                _ => overused_edges += 1,
-            }
-            for w in [u, v] {
-                let first_id =
-                    register(w, faces[0], &mut vf_to_id, &mut vert_corners, &mut parent)?;
-                for &fi in &faces[1..] {
-                    let id = register(w, fi, &mut vf_to_id, &mut vert_corners, &mut parent)?;
-                    dsu_union(&mut parent, first_id, id);
-                }
+            for &face in around {
+                links.push((u, around[0], face));
+                links.push((v, around[0], face));
             }
         }
 
-        let mut disconnected_fans = Vec::new();
-        for (v, ids) in vert_corners {
-            if ids.len() <= 1 {
-                continue;
-            }
-            let r0 = dsu_find(&mut parent, ids[0]);
-            if ids[1..].iter().any(|&id| dsu_find(&mut parent, id) != r0) {
-                disconnected_fans.push(v);
+        // Sorting groups the links by vertex and removes any trace of hash-map order.
+        links.sort_unstable();
+        for at_vertex in links.chunk_by(|a, b| a.0 == b.0) {
+            if count_groups(at_vertex) > 1 {
+                report.disconnected_fans.push(at_vertex[0].0);
             }
         }
-
-        Ok(SurfaceReport {
-            boundary_edges,
-            inconsistent_edges,
-            overused_edges,
-            disconnected_fans,
-        })
+        Ok(report)
     }
 }
 
-/// Reusable one-shot lookup index for matching simple directed face rings up to cyclic rotation (#903).
+/// Number of connected groups among the faces named by one vertex's links (union-find).
+fn count_groups(links: &[(usize, usize, usize)]) -> usize {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut faces: SmallVec<[usize; 16]> = links.iter().flat_map(|l| [l.1, l.2]).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    let mut parent: SmallVec<[usize; 16]> = (0..faces.len()).collect();
+    let mut groups = faces.len();
+    for &(_, a, b) in links {
+        // Every face of `links` is in `faces`, so both searches succeed.
+        let (Ok(a), Ok(b)) = (faces.binary_search(&a), faces.binary_search(&b)) else {
+            continue;
+        };
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        if ra != rb {
+            parent[ra.max(rb)] = ra.min(rb);
+            groups -= 1;
+        }
+    }
+    groups
+}
+
+/// Finds which source face is the same directed vertex loop as a query, whatever corner each
+/// starts at, and hands every source face out at most once.
 ///
-/// Ambiguous duplicate rings in the source set are marked unmatchable; reversed windings do not
-/// match and do not consume a donor; each unique donor can be taken at most once.
+/// A loop is stored under the rotation that starts at its smallest vertex. That rotation is
+/// unique because stored loops never repeat a vertex, so a lookup is one hash probe.
 #[derive(Debug, Clone)]
 pub struct DirectedFaceIndex {
-    entries: HashMap<SmallVec<[usize; 4]>, Option<(usize, usize)>>,
+    /// Rotated loop -> source face and the corner its smallest vertex had there. `None` marks a
+    /// loop that is ambiguous or already handed out.
+    slots: HashMap<SmallVec<[usize; 4]>, Option<(usize, usize)>>,
 }
 
 impl DirectedFaceIndex {
-    fn canonicalize(ring: &[usize]) -> Option<(SmallVec<[usize; 4]>, usize)> {
-        let m = ring.len();
-        if m < 3 {
-            return None;
-        }
-        // Require distinct vertex indices (simple ring).
-        for i in 0..m {
-            if ring[i + 1..].contains(&ring[i]) {
-                return None;
+    /// Index `faces` by loop. Loops with fewer than three corners or a repeated vertex are left
+    /// out, and a loop that occurs more than once can never be taken.
+    pub fn new<'a>(faces: impl IntoIterator<Item = &'a [usize]>) -> Self {
+        let mut slots = HashMap::new();
+        for (face, ring) in faces.into_iter().enumerate() {
+            if let Some((key, first)) = Self::rotated(ring) {
+                slots
+                    .entry(key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some((face, first)));
             }
         }
-        let min_pos = ring
-            .iter()
-            .enumerate()
-            .min_by_key(|&(_, &v)| v)
-            .map(|(i, _)| i)?;
-        let mut key = SmallVec::with_capacity(m);
-        key.extend_from_slice(&ring[min_pos..]);
-        key.extend_from_slice(&ring[..min_pos]);
-        Some((key, min_pos))
+        Self { slots }
     }
 
-    /// Build a directed face index from source face vertex rings in a common vertex index space.
-    pub fn new<'a>(faces: impl IntoIterator<Item = &'a [usize]>) -> Self {
-        let mut entries: HashMap<SmallVec<[usize; 4]>, Option<(usize, usize)>> = HashMap::new();
-        for (fi, ring) in faces.into_iter().enumerate() {
-            let Some((key, k_src)) = Self::canonicalize(ring) else {
-                continue;
-            };
-            entries
-                .entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some((fi, k_src)));
-        }
-        Self { entries }
-    }
-
-    /// Match `face` against a unique unused donor ring with identical directed winding.
+    /// Take the source face with the same directed loop as `face`.
     ///
-    /// Returns `Some((source_face_idx, rotation))` where rotating the source face's corner arrays
-    /// left by `rotation` aligns them with `face`'s corner order (`face[j] == source[(j + rotation) % m]`).
+    /// Returns its position in the input and a `shift` such that corner `j` of `face` is corner
+    /// `(j + shift) % n` of the source. A reversed loop does not match and uses nothing up.
     pub fn take(&mut self, face: &[usize]) -> Option<(usize, usize)> {
-        let (key, k_q) = Self::canonicalize(face)?;
-        let slot = self.entries.get_mut(&key)?;
-        let (src_idx, k_src) = slot.take()?;
-        let m = face.len();
-        let rot = (k_src + m - k_q) % m;
-        Some((src_idx, rot))
+        let (key, first) = Self::rotated(face)?;
+        let (source, source_first) = self.slots.get_mut(&key)?.take()?;
+        let n = face.len();
+        Some((source, (source_first + n - first) % n))
     }
+
+    /// The loop rotated to start at its smallest vertex, and where that vertex was.
+    fn rotated(ring: &[usize]) -> Option<(SmallVec<[usize; 4]>, usize)> {
+        if ring.len() < 3 || has_repeat(ring) {
+            return None;
+        }
+        let first = (0..ring.len()).min_by_key(|&i| ring[i])?;
+        let mut key = SmallVec::with_capacity(ring.len());
+        key.extend_from_slice(&ring[first..]);
+        key.extend_from_slice(&ring[..first]);
+        Some((key, first))
+    }
+}
+
+/// True if any index occurs twice.
+fn has_repeat(ring: &[usize]) -> bool {
+    let mut sorted: SmallVec<[usize; 8]> = SmallVec::from_slice(ring);
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0] == w[1])
 }
 
 /// Non-mutating plan for joining two adjacent triangles into one convex quad.
@@ -914,14 +897,159 @@ pub struct PlanarTriangleJoin {
     pub corners: [(usize, usize); 4],
 }
 
-/// Read-only topology plan for reversing regular quad subdivision (#873).
+/// Survivors and coarse quads found by [`PolyMesh::unsubdivide_plan`], in original vertex indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsubdividePlan {
-    /// Original vertex indices surviving after each alternating bipartite dissolve pass.
+    /// For each pass, the vertices that remain after it, ascending.
     pub survivors: Vec<Vec<usize>>,
-    /// Resulting oriented coarse quad loops in original vertex indices.
+    /// The quads left after the last pass, wound like the input faces.
     pub quads: Vec<[usize; 4]>,
 }
+
+/// Split the vertices of a closed quad surface into two classes that every edge joins.
+///
+/// Returns the class of each vertex relative to `seed`: `Some(true)` for the seed's own class,
+/// `None` for vertices no quad uses. Fails if the surface is not one closed, consistently wound
+/// 2-manifold piece containing `seed`, or if no such split exists.
+fn two_colour_quads(
+    quads: &[[usize; 4]],
+    vert_count: usize,
+    seed: usize,
+) -> Result<Vec<Option<bool>>, String> {
+    let adjacency = check_quad_surface(quads, vert_count, seed)?;
+    let mut class: Vec<Option<bool>> = vec![None; vert_count];
+    class[seed] = Some(true);
+    let mut stack = vec![seed];
+    while let Some(v) = stack.pop() {
+        let next_class = class[v].map(|c| !c);
+        for &w in &adjacency[v] {
+            if class[w].is_none() {
+                class[w] = next_class;
+                stack.push(w);
+            } else if class[w] != next_class {
+                return Err(format!(
+                    "unsubdivide_plan: edge ({v}, {w}) closes an odd loop, so the vertices do not alternate"
+                ));
+            }
+        }
+    }
+    Ok(class)
+}
+
+/// Check that `quads` form one closed, consistently wound 2-manifold piece containing `seed`, and
+/// return the neighbours of every vertex.
+fn check_quad_surface(
+    quads: &[[usize; 4]],
+    vert_count: usize,
+    seed: usize,
+) -> Result<Vec<Vec<usize>>, String> {
+    let edges = EdgeAdjacency::from_loops(quads.iter().map(|q| q.as_slice()));
+    let report = edges.surface_report()?;
+    if report.boundary_edges + report.inconsistent_edges + report.overused_edges > 0
+        || !report.disconnected_fans.is_empty()
+    {
+        return Err("unsubdivide_plan: the quads do not form a closed, consistently wound surface".into());
+    }
+
+    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); vert_count];
+    for quad in quads {
+        for i in 0..4 {
+            // The opposite direction of each edge comes from the quad on its other side.
+            neighbours[quad[i]].push(quad[(i + 1) % 4]);
+        }
+    }
+    if neighbours.get(seed).is_none_or(Vec::is_empty) {
+        return Err(format!("unsubdivide_plan: vertex {seed} is not on the surface"));
+    }
+    let mut reached = vec![false; vert_count];
+    reached[seed] = true;
+    let mut stack = vec![seed];
+    while let Some(v) = stack.pop() {
+        for &w in &neighbours[v] {
+            if !reached[w] {
+                reached[w] = true;
+                stack.push(w);
+            }
+        }
+    }
+    if (0..vert_count).any(|v| !reached[v] && !neighbours[v].is_empty()) {
+        return Err("unsubdivide_plan: the surface has more than one piece".into());
+    }
+    Ok(neighbours)
+}
+
+/// Undo one refinement step: merge the four quads around each vertex of the class `Some(false)`.
+fn merge_around_removed(
+    quads: &[[usize; 4]],
+    class: &[Option<bool>],
+) -> Result<Vec<[usize; 4]>, String> {
+    // Within a quad, the corners after and before a removed corner are both kept. Seen from
+    // outside, stepping from the first to the second turns about the removed vertex in the same
+    // sense as the quads are wound.
+    let mut steps: Vec<Vec<(usize, usize)>> = vec![Vec::new(); class.len()];
+    for quad in quads {
+        for i in 0..4 {
+            if class[quad[i]] == Some(false) {
+                steps[quad[i]].push((quad[(i + 1) % 4], quad[(i + 3) % 4]));
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(quads.len() / 2);
+    for (v, around) in steps.iter().enumerate() {
+        if around.is_empty() {
+            continue;
+        }
+        if around.len() != 4 {
+            return Err(format!(
+                "unsubdivide_plan: vertex {v} would be removed but has {} quads around it, not 4",
+                around.len()
+            ));
+        }
+        let mut ring = [around[0].0; 4];
+        for i in 0..4 {
+            let onward = around.iter().find(|s| s.0 == ring[i]).map(|s| s.1);
+            // The fourth step must lead back to the start.
+            let expected_end = i == 3;
+            match onward {
+                Some(next) if !expected_end => ring[i + 1] = next,
+                Some(next) if next == ring[0] => {}
+                _ => {
+                    return Err(format!(
+                        "unsubdivide_plan: the quads around vertex {v} do not form one ring"
+                    ));
+                }
+            }
+        }
+        if has_repeat(&ring) {
+            return Err(format!(
+                "unsubdivide_plan: merging around vertex {v} gives a quad with a repeated vertex"
+            ));
+        }
+        merged.push(ring);
+    }
+    Ok(merged)
+}
+
+/// Axis letter in either case to coordinate slot.
+pub(crate) fn axis_slot(axis: char) -> Option<usize> {
+    match axis.to_ascii_lowercase() {
+        'x' => Some(0),
+        'y' => Some(1),
+        'z' => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the range `lo..hi` is long enough to divide by: finite, and above the rounding noise
+/// of coordinates that size. The factor leaves about four digits beyond double precision.
+pub(crate) fn has_extent(lo: f64, hi: f64) -> bool {
+    let extent = hi - lo;
+    extent.is_finite() && extent > 1e-12 * lo.abs().max(hi.abs())
+}
+
+/// A polygon's Newell vector is noise if it is below this fraction of the squared perimeter. The
+/// ratio does not depend on size, and rounding alone gives values near 1e-16.
+const NO_AREA_RATIO: f64 = 1e-14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolyMesh {
@@ -941,7 +1069,8 @@ pub struct PolyMesh {
     pub render_meta: Option<Box<MeshRenderMeta>>,
     #[serde(default)]
     pub surfaces: Vec<AnalyticSurface>,
-    /// Number of bodies requested by multi-point placements or non-union patterns.
+    /// How many deliberately separate placements this mesh holds. Instancing sets it, as do
+    /// linear and radial patterns that keep their copies apart; lint reads it.
     /// This local lint hint is cleared when separate meshes are combined.
     #[serde(skip)]
     pub placement_count: usize,
@@ -1009,7 +1138,7 @@ impl GeomHasher {
     }
 
     #[inline(always)]
-    fn words3(&mut self, x0: u64, x1: u64, x2: u64) {
+    pub(crate) fn words3(&mut self, x0: u64, x1: u64, x2: u64) {
         self.a = (self.a.rotate_left(23) ^ x0).wrapping_mul(Self::K0);
         self.b = (self.b.rotate_left(29) ^ x1).wrapping_mul(Self::K1);
         self.c = (self.c.rotate_left(19) ^ x2).wrapping_mul(Self::K2);
@@ -1041,7 +1170,7 @@ impl GeomHasher {
         self.h = (self.h.rotate_left(33) ^ x3).wrapping_mul(Self::K7);
     }
 
-    pub(crate) fn finish(self) -> u128 {
+    pub(crate) fn finish(&self) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
             k = k.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1065,6 +1194,18 @@ impl GeomHasher {
     }
 }
 
+/// Cosine of a smoothing angle in degrees. Angles above 180 mean 180.
+#[inline]
+fn smooth_cosine(deg: f64) -> f64 {
+    deg.min(180.0).to_radians().cos()
+}
+
+impl Default for GeomHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for PolyMesh {
     fn default() -> Self {
         Self::new()
@@ -1076,9 +1217,11 @@ impl Default for PolyMesh {
 pub const DEFAULT_SMOOTH_ANGLE_DEG: f64 = 35.0;
 
 impl PolyMesh {
-    /// Feed every field to an operation-cache key. `false` when the mesh holds data too large to
-    /// be worth hashing (embedded images). Lists all fields so a new one cannot be forgotten.
-    pub(crate) fn hash_content(&self, key: &mut crate::op_cache::OpKeyBuilder) -> bool {
+    /// Feed everything this mesh holds to a cache key.
+    ///
+    /// Both structs are taken apart without `..`, so a new field does not compile until someone
+    /// decides how it enters the key.
+    pub(crate) fn describe_content(&self, key: &mut crate::op_cache::OpKeyBuilder) {
         let Self {
             verts,
             faces,
@@ -1094,15 +1237,42 @@ impl PolyMesh {
             si_cert,
             manifold_cert,
         } = self;
-        key.word(verts.len() as u64);
-        for v in verts {
-            key.word(v.x.to_bits());
-            key.word(v.y.to_bits());
-            key.word(v.z.to_bits());
+        if materials
+            .iter()
+            .any(|m| m.base_color_tex.is_some() || m.emissive_tex.is_some())
+        {
+            key.reject();
         }
+        if !key.is_usable() {
+            return;
+        }
+
+        key.opt_float(*smooth_angle_deg);
+        key.word(u64::from(*weighted_normals));
+        key.word(*placement_count as u64);
+        key.word(*next_lineage);
+        key.opt_u128(*si_cert);
+        key.opt_u128(*manifold_cert);
+        // `Debug` prints floats in shortest round-trip form, which tells all values apart.
+        key.debug(pivot);
+        key.debug(render_meta);
+        key.debug(intents);
+        key.debug(materials);
+
+        key.word(surfaces.len() as u64);
+        for surface in surfaces {
+            key.surface(surface);
+        }
+        key.word(verts.len() as u64);
+        for &v in verts {
+            key.point(v);
+        }
+
+        /// Marks a face whose tags equal those of the face before it. No tag list is this long.
+        const SAME_TAGS: u64 = u32::MAX as u64;
         key.word(faces.len() as u64);
-        let mut last_tags: Option<&[Tag]> = None;
-        for f in faces {
+        let mut previous_tags: Option<&[Tag]> = None;
+        for face in faces {
             let Face {
                 verts,
                 lineage,
@@ -1112,68 +1282,55 @@ impl PolyMesh {
                 uvs,
                 colors,
                 surface,
-            } = f;
-            key.word(verts.len() as u64 | (uvs.len() as u64) << 20 | (colors.len() as u64) << 40);
-            for &v in verts {
-                key.word(v as u64);
-            }
+            } = face;
+            let repeated = previous_tags == Some(tags.as_slice());
+            let tag_word = if repeated { SAME_TAGS } else { tags.len() as u64 };
+            let surface_word = surface.map_or(0, |s| {
+                1 | (u64::from(s.same_sense) << 1) | (u64::from(s.id) << 2)
+            });
+            let slot = key.op_slot(*op_id);
+            key.word(verts.len() as u64 | (tag_word << 32));
+            key.word(uvs.len() as u64 | ((colors.len() as u64) << 32));
+            key.word(u64::from(slot) | (u64::from(*mat_id) << 32));
             key.word(*lineage);
-            let op = key.op_id(*op_id);
-            let same_tags = last_tags == Some(tags.as_slice());
-            key.word(op | u64::from(*mat_id) << 32 | u64::from(same_tags) << 63);
-            if !same_tags {
-                key.word(tags.len() as u64);
-                for t in tags {
-                    key.text(t.as_str());
+            key.word(surface_word);
+            for &vi in verts {
+                key.word(vi as u64);
+            }
+            if !repeated {
+                for tag in tags {
+                    key.text(tag);
                 }
-                last_tags = Some(tags);
+                previous_tags = Some(tags.as_slice());
             }
-            for [u, v] in uvs {
-                key.word(u64::from(u.to_bits()) << 32 | u64::from(v.to_bits()));
+            let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
+            for &[u, v] in uvs {
+                key.word(pair(u, v));
             }
-            for [r, g, b, a] in colors {
-                key.word(u64::from(r.to_bits()) << 32 | u64::from(g.to_bits()));
-                key.word(u64::from(b.to_bits()) << 32 | u64::from(a.to_bits()));
+            for &[r, g, b, a] in colors {
+                key.word(pair(r, g));
+                key.word(pair(b, a));
             }
-            key.word(surface.map_or(u64::MAX, |s| u64::from(s.id) << 1 | u64::from(s.same_sense)));
         }
-        key.debug(&(smooth_angle_deg, weighted_normals, pivot, render_meta));
-        key.debug(&(placement_count, next_lineage, si_cert, manifold_cert));
-        key.word(intents.len() as u64);
-        for intent in intents {
-            key.text(intent);
-        }
-        key.word(surfaces.len() as u64);
-        for s in surfaces {
-            s.hash_content(key);
-        }
-        if materials
-            .iter()
-            .any(|m| m.base_color_tex.is_some() || m.emissive_tex.is_some()) {
-            return false;
-        }
-        key.debug(materials);
-        true
     }
 
-    /// Approximate heap size, to bound caches.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        use std::mem::size_of;
-        let per_face = |f: &Face| f.uvs.len() * size_of::<[f32; 2]>() + f.colors.len() * size_of::<[f32; 4]>();
-        self.verts.len() * size_of::<Vec3>()
-            + self.faces.len() * size_of::<Face>()
-            + self.faces.iter().map(per_face).sum::<usize>()
-            + self.surfaces.len() * size_of::<AnalyticSurface>()
-            + self.materials.len() * size_of::<Material>()
+    /// Rough heap footprint in bytes, for cache budgeting.
+    pub(crate) fn heap_estimate(&self) -> usize {
+        fn of<T>(items: &[T]) -> usize {
+            std::mem::size_of_val(items)
+        }
+        let per_face: usize = self.faces.iter().map(|f| of(&f.uvs) + of(&f.colors)).sum();
+        of(&self.verts) + of(&self.faces) + of(&self.surfaces) + of(&self.materials) + per_face
     }
 
-    /// Take over the certificates of `other`, which must have the same geometry.
-    pub(crate) fn copy_certificates(&mut self, other: (Option<u128>, Option<u128>)) {
-        (self.si_cert, self.manifold_cert) = other;
-    }
-
+    /// Fingerprints behind the self-intersection and closed-manifold certificates.
     pub(crate) fn raw_certificates(&self) -> (Option<u128>, Option<u128>) {
         (self.si_cert, self.manifold_cert)
+    }
+
+    /// Take over the certificates of a mesh known to have the same content.
+    pub(crate) fn set_raw_certificates(&mut self, certs: (Option<u128>, Option<u128>)) {
+        (self.si_cert, self.manifold_cert) = certs;
     }
 
     pub fn new() -> Self {
@@ -1428,7 +1585,7 @@ impl PolyMesh {
             ));
         }
 
-        candidates.sort_shared_by(|(a0, p0), (a1, p1)| {
+        candidates.sort_by(|(a0, p0), (a1, p1)| {
             a0.total_cmp(a1)
                 .then_with(|| p0.faces.cmp(&p1.faces))
                 .then_with(|| p0.verts.cmp(&p1.verts))
@@ -1616,7 +1773,7 @@ impl PolyMesh {
                     });
                 let ct = ang
                     .filter(|&deg| deg > 0.0)
-                    .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
+                    .map(smooth_cosine);
                 if ct.is_some() {
                     any_s = true;
                     if wt {
@@ -1632,7 +1789,7 @@ impl PolyMesh {
             let ct = self
                 .smooth_angle_deg
                 .filter(|&deg| deg > 0.0)
-                .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
+                .map(smooth_cosine);
             let wt = self.weighted_normals;
             (
                 Vec::new(),
@@ -2189,7 +2346,8 @@ impl PolyMesh {
             }
         };
 
-        let incident_fallback = |vi: usize| -> Vec3 {
+        // Area-weighted normal of the valid faces around a vertex, zero without any.
+        let normal_around = |vi: usize| -> Vec3 {
             let mut acc = Vec3::ZERO;
             if vi < nv {
                 for &(nfi_u32, _) in incident(vi) {
@@ -2200,6 +2358,24 @@ impl PolyMesh {
                 }
             }
             acc
+        };
+
+        // Unit normal for a corner at `vi` of a degenerate face `fi`: borrowed from the faces at
+        // this corner, else from those at any of its corners, else up.
+        let borrowed_normal = |fi: usize, vi: usize| -> Vec3 {
+            let mut borrowed = normal_around(vi).normalized();
+            if borrowed == Vec3::ZERO {
+                for &ovi in &self.faces[fi].verts {
+                    borrowed += normal_around(ovi);
+                }
+                borrowed = borrowed.normalized();
+            }
+            // False for NaN too, which malformed coordinates can cause.
+            if (borrowed.len_sq() - 1.0).abs() < 1e-6 {
+                borrowed
+            } else {
+                Vec3::Z
+            }
         };
 
         // Each bit records one angle test. Reuse the masks across corners, growing
@@ -2305,7 +2481,9 @@ impl PolyMesh {
                     let ct_opt = face_ct(fi);
                     let wt_here = face_wt(fi);
                     let sid_here = if has_spans { face_span_id[fi] } else { 0 };
-                    let mut acc = Vec3::ZERO;
+                    // Without a smoothing angle the face normal stands alone.
+                    let flat_shaded = ct_opt.is_none() && fn0_valid;
+                    let mut acc = if flat_shaded { fn0 } else { Vec3::ZERO };
                     if let Some(ct) = ct_opt {
                         let thresh = ct - 1e-6;
                         if fn0_valid && vi < nv {
@@ -2453,30 +2631,11 @@ impl PolyMesh {
                                 }
                             }
                         }
-                    } else if fn0_valid {
-                        acc = fn0;
                     }
-
-                    let n = if acc.len_sq() > 1e-18 {
-                        acc.normalized()
-                    } else if fn0_valid {
-                        fn0.normalized()
-                    } else {
-                        // Degenerate/collinear sliver face: inherit unit normal from incident valid faces
-                        let fb = incident_fallback(vi);
-                        if fb.len_sq() > 1e-18 {
-                            fb.normalized()
-                        } else {
-                            let mut face_fb = Vec3::ZERO;
-                            for &ovi in &self.faces[fi].verts {
-                                face_fb += incident_fallback(ovi);
-                            }
-                            if face_fb.len_sq() > 1e-18 {
-                                face_fb.normalized()
-                            } else {
-                                Vec3::Z
-                            }
-                        }
+                    let n = match (acc.len_sq() > 1e-18, fn0_valid) {
+                        (true, _) => acc.normalized(),
+                        (false, true) => fn0,
+                        (false, false) => borrowed_normal(fi, vi),
                     };
                     flat_buf[corner].write(n);
                 }
@@ -2489,8 +2648,8 @@ impl PolyMesh {
     }
 
     /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
-    /// When `smooth_angle_deg` is `None`, returns flat face normals with guaranteed unit-length
-    /// fallback from incident non-degenerate faces on collinear/micro-sliver faces.
+    ///
+    /// Every normal has unit length, including those of degenerate faces.
     pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
         let (flat, offsets) = self.compute_corner_normals_flat();
         (0..self.faces.len())
@@ -2912,7 +3071,7 @@ impl PolyMesh {
         (self.verts[b] - origin).cross(self.verts[c] - origin)
     }
 
-    /// Origin-shifted Newell's method for translation-invariant, robust polygon normal.
+    /// Unit normal of face `fi`, or zero for fewer than 3 vertices and for a face without area.
     pub fn face_normal(&self, fi: usize) -> Vec3 {
         let fv = &self.faces[fi].verts;
         let n = fv.len();
@@ -3814,170 +3973,217 @@ impl PolyMesh {
             .collect())
     }
 
-    /// Compute one unit area-weighted vertex normal per vertex using original polygon areas
-    /// (neutral face-area weighting from Blender `MOD_weighted_normal.cc`, GPL-2.0-or-later) (#892).
+    /// Twice the area times the unit normal of a polygon (its Newell vector), and its perimeter.
+    /// The vector is `None` when the polygon has no area. Corners must be valid indices.
+    fn newell_and_perimeter(&self, corners: &[usize]) -> (Option<Vec3>, f64) {
+        let Some(&anchor) = corners.first() else {
+            return (None, 0.0);
+        };
+        // Coordinates relative to one corner keep precision far from the origin.
+        let origin = self.verts[anchor];
+        let mut sum = Vec3::ZERO;
+        let mut perimeter = 0.0;
+        for (i, &v) in corners.iter().enumerate() {
+            let a = self.verts[v] - origin;
+            let b = self.verts[corners[(i + 1) % corners.len()]] - origin;
+            sum += newell_edge(a, b);
+            perimeter += (b - a).len();
+        }
+        let usable = sum.is_finite() && sum.len() > NO_AREA_RATIO * perimeter * perimeter;
+        (usable.then_some(sum), perimeter)
+    }
+
+    /// Check in this order that the mesh has vertices, that `points`, called `name` in the error,
+    /// are finite, and that every vertex is.
+    fn check_input(&self, caller: &str, name: &str, points: &[Vec3]) -> Result<(), String> {
+        if self.verts.is_empty() {
+            Err(format!("{caller}: empty mesh"))
+        } else if points.iter().all(|p| p.is_finite()) {
+            self.check_finite_verts(caller)
+        } else {
+            Err(format!("{caller}: {name} must be finite"))
+        }
+    }
+
+    fn check_finite_verts(&self, what: &str) -> Result<(), String> {
+        match self.verts.iter().position(|p| !p.is_finite()) {
+            Some(v) => Err(format!("{what}: vertex {v} has a non-finite position")),
+            None => Ok(()),
+        }
+    }
+
+    /// Unit normal of every vertex, averaging the faces around it in proportion to their area.
     ///
-    /// Rejects isolated vertices or vertices whose accumulated weighted normal has magnitude `<= 1e-6`.
+    /// Large faces dominate, so a flat panel keeps its normal next to narrow bevel strips. The
+    /// mesh is not changed. Fails for an empty mesh and for a vertex whose faces give no
+    /// direction: an unused one, or one whose faces cancel to within 1e-12 of their total area.
     pub fn area_weighted_vertex_normals(&self) -> Result<Vec<Vec3>, String> {
         if self.verts.is_empty() || self.faces.is_empty() {
             return Err("area_weighted_vertex_normals: empty mesh".into());
         }
-        let mut acc = vec![Vec3::ZERO; self.verts.len()];
-        for (fi, f) in self.faces.iter().enumerate() {
-            let n = self.face_normal(fi);
-            let area = self.face_area(fi);
-            if n.len_sq() <= 1e-24 || !area.is_finite() || area <= 0.0 {
-                continue;
+        self.check_finite_verts("area_weighted_vertex_normals")?;
+        let mut sums = vec![Vec3::ZERO; self.verts.len()];
+        let mut totals = vec![0.0f64; self.verts.len()];
+        for (fi, face) in self.faces.iter().enumerate() {
+            if let Some(&v) = face.verts.iter().find(|&&v| v >= self.verts.len()) {
+                return Err(format!(
+                    "area_weighted_vertex_normals: face {fi} refers to missing vertex {v}"
+                ));
             }
-            let w = n.normalized() * area;
-            for (ci, &vi) in f.verts.iter().enumerate() {
-                if vi < acc.len() && !f.verts[..ci].contains(&vi) {
-                    acc[vi] += w;
+            let (Some(weighted), _) = self.newell_and_perimeter(&face.verts) else {
+                continue;
+            };
+            let weight = weighted.len();
+            for (i, &v) in face.verts.iter().enumerate() {
+                if !face.verts[..i].contains(&v) {
+                    sums[v] += weighted;
+                    totals[v] += weight;
                 }
             }
         }
-        let mut out = Vec::with_capacity(self.verts.len());
-        for (vi, sum) in acc.into_iter().enumerate() {
-            let len = sum.len();
-            if !len.is_finite() || len <= 1e-6 {
-                return Err(format!(
-                    "area_weighted_vertex_normals: degenerate or isolated vertex {vi} (weight={len})"
-                ));
-            }
-            out.push(sum / len);
-        }
-        Ok(out)
-    }
-
-    /// Compute one unit radial ellipsoid vertex normal per vertex about `center` using the mesh
-    /// AABB extents as ellipsoid axes (Blender `MOD_normal_edit.cc`, GPL-2.0-or-later) (#892).
-    ///
-    /// Rejects non-finite `center`, degenerate AABB extents (`< 1e-6`), or vertices whose
-    /// ellipsoid gradient has magnitude `< 1e-9` (e.g. coincident with `center`).
-    pub fn radial_vertex_normals(&self, center: Vec3) -> Result<Vec<Vec3>, String> {
-        if self.verts.is_empty() {
-            return Err("radial_vertex_normals: empty mesh".into());
-        }
-        if !center.is_finite() {
-            return Err("radial_vertex_normals: center must be finite".into());
-        }
-        let ext = self.aabb().size();
-        if !ext.is_finite() || ext.x < 1e-6 || ext.y < 1e-6 || ext.z < 1e-6 {
-            return Err(format!(
-                "radial_vertex_normals: degenerate AABB extents ({}, {}, {})",
-                ext.x, ext.y, ext.z
-            ));
-        }
-        let inv_sq = Vec3::new(
-            1.0 / (ext.x * ext.x),
-            1.0 / (ext.y * ext.y),
-            1.0 / (ext.z * ext.z),
-        );
-        let mut out = Vec::with_capacity(self.verts.len());
-        for (vi, &p) in self.verts.iter().enumerate() {
-            let d = p - center;
-            let grad = Vec3::new(d.x * inv_sq.x, d.y * inv_sq.y, d.z * inv_sq.z);
-            let len = grad.len();
-            if !len.is_finite() || len < 1e-9 {
-                return Err(format!(
-                    "radial_vertex_normals: vertex {vi} coincides with radial center"
-                ));
-            }
-            out.push(grad / len);
-        }
-        Ok(out)
-    }
-
-    /// Sample an existing face-incident directed edge `[a, b]` at uniform stations for a
-    /// constant-radius skin sweep (#891).
-    ///
-    /// Follows Blender `MOD_skin.cc` (`calc_edge_subdivisions`, GPL-2.0-or-later): counts full
-    /// diameters `floor(len_f32 / (2 * radius_f32))` capped at `128` interior stations and
-    /// interpolates in double precision from `verts[a]` to `verts[b]`. Rejects non-adjacent
-    /// diagonals, loose/out-of-range vertices, zero-length edges, and non-positive/non-finite radii.
-    pub fn skin_link_path(&self, edge: [usize; 2], radius: f64) -> Result<Vec<Vec3>, String> {
-        if !radius.is_finite() || radius <= 0.0 {
-            return Err("skin_link_path: radius must be finite and positive".into());
-        }
-        let [a, b] = edge;
-        if a >= self.verts.len() || b >= self.verts.len() || a == b {
-            return Err(format!(
-                "skin_link_path: invalid edge [{a}, {b}] for mesh with {} vertices",
-                self.verts.len()
-            ));
-        }
-        let is_face_edge = self.faces.iter().any(|f| {
-            let n = f.verts.len();
-            (0..n).any(|i| {
-                let u = f.verts[i];
-                let v = f.verts[(i + 1) % n];
-                (u == a && v == b) || (u == b && v == a)
+        sums.iter()
+            .zip(&totals)
+            .enumerate()
+            .map(|(v, (&sum, &total))| {
+                let len = sum.len();
+                if len.is_finite() && len > 1e-12 * total {
+                    Ok(sum / len)
+                } else {
+                    Err(format!(
+                        "area_weighted_vertex_normals: the faces at vertex {v} give no direction"
+                    ))
+                }
             })
-        });
-        if !is_face_edge {
-            return Err(format!(
-                "skin_link_path: [{a}, {b}] is not an edge of any face"
-            ));
-        }
-        let p0 = self.verts[a];
-        let p1 = self.verts[b];
-        let delta = p1 - p0;
-        let len = delta.len();
-        if !len.is_finite() || len <= 1e-12 {
-            return Err("skin_link_path: degenerate zero-length edge".into());
-        }
-        let interior = ((len as f32 / (2.0_f32 * radius as f32)).floor().max(0.0) as usize).min(128);
-        let steps = interior + 1;
-        let mut path = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            if i == 0 {
-                path.push(p0);
-            } else if i == steps {
-                path.push(p1);
-            } else {
-                path.push(p0 + delta * (i as f64 / steps as f64));
-            }
-        }
-        Ok(path)
+            .collect()
     }
 
-    /// Compute an affine `(scale_x, yaw_deg, translation)` transform fitting this mesh's X extent
-    /// to a horizontal 3D segment `(a, b)` at constant Z while preserving vertex/face indices (#890).
+    /// Unit normal of every vertex as if it lay on an ellipsoid about `center` with the
+    /// proportions of the bounding box.
     ///
-    /// Applying `m.scale(Vec3::new(k, 1.0, 1.0))`, `m.rotate_deg(0.0, 0.0, yaw)`, and
-    /// `m.translate(t)` maps the mesh's `min_x` plane to `a` and `max_x` plane to `b`, preserving
-    /// any cross-section offset from the local X axis (following Blender `curve_deform.cc`,
-    /// GPL-2.0-or-later). Rejects empty/zero-X meshes, zero-length, and non-horizontal segments.
-    pub fn x_segment_transform(&self, a: Vec3, b: Vec3) -> Result<(f64, f64, Vec3), String> {
-        if self.verts.is_empty() {
-            return Err("x_segment_transform: empty mesh".into());
+    /// This shades a rounded but faceted shape smoothly, whatever its faces are. The ellipsoids
+    /// `(x/a)^2 + (y/b)^2 + (z/c)^2 = const` for extents `a, b, c` have the gradient
+    /// `(x/a^2, y/b^2, z/c^2)`, which is normalized. Fails for an empty mesh, a non-finite centre,
+    /// a flat bounding box, and a vertex within 1e-12 extents of the centre.
+    pub fn radial_vertex_normals(&self, center: Vec3) -> Result<Vec<Vec3>, String> {
+        self.check_input("radial_vertex_normals", "centre", &[center])?;
+        let bb = self.aabb();
+        let (lo, hi, ext) = (bb.min.to_array(), bb.max.to_array(), bb.size());
+        let longest = ext.x.max(ext.y).max(ext.z);
+        let shortest = ext.x.min(ext.y).min(ext.z);
+        if (0..3).any(|k| !has_extent(lo[k], hi[k])) || shortest <= 1e-12 * longest {
+            return Err("radial_vertex_normals: the bounding box is flat".into());
         }
-        if !a.is_finite() || !b.is_finite() {
-            return Err("x_segment_transform: segment endpoints must be finite".into());
+        self.verts
+            .iter()
+            .enumerate()
+            .map(|(v, &p)| {
+                let d = p - center;
+                let unit = Vec3::new(d.x / ext.x, d.y / ext.y, d.z / ext.z);
+                // Scaling the gradient by the shortest extent keeps it near unit size.
+                let gradient = Vec3::new(
+                    unit.x * (shortest / ext.x),
+                    unit.y * (shortest / ext.y),
+                    unit.z * (shortest / ext.z),
+                );
+                let len = gradient.len();
+                if unit.len() > 1e-12 && len > 0.0 && len.is_finite() {
+                    Ok(gradient / len)
+                } else {
+                    Err(format!("radial_vertex_normals: vertex {v} is at the centre"))
+                }
+            })
+            .collect()
+    }
+
+    /// Evenly spaced stations along a mesh edge, for sweeping a tube of `radius` over it.
+    ///
+    /// There are as many interior stations as whole tube diameters fit in the edge, plus the two
+    /// ends, which equal the vertex positions exactly. The path runs from `edge[0]` to `edge[1]`.
+    /// Fails unless the radius is positive, the pair is a side of some face, and the edge has
+    /// length. More than 100 000 interior stations is an error too, to bound memory.
+    pub fn skin_link_path(&self, edge: [usize; 2], radius: f64) -> Result<Vec<Vec3>, String> {
+        const MAX_STATIONS: f64 = 100_000.0;
+        let [from, to] = edge;
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(format!("skin_link_path: radius must be finite and positive (got {radius})"));
         }
-        let d = b - a;
-        if d.z.abs() > 1e-9 {
+        let (Some(&start), Some(&end)) = (self.verts.get(from), self.verts.get(to)) else {
+            return Err(format!("skin_link_path: edge [{from}, {to}] is out of range"));
+        };
+        let is_side = from != to
+            && self.faces.iter().any(|f| {
+                let n = f.verts.len();
+                (0..n).any(|i| edge_key(f.verts[i], f.verts[(i + 1) % n]) == edge_key(from, to))
+            });
+        if !is_side {
+            return Err(format!("skin_link_path: [{from}, {to}] is not a side of any face"));
+        }
+        let span = end - start;
+        let length = span.len();
+        if !length.is_finite() || length <= 0.0 {
+            return Err(format!("skin_link_path: edge [{from}, {to}] has no usable length"));
+        }
+
+        // An edge of exactly five diameters may divide to 4.999999999999999, since neither its
+        // length nor the radius need be representable. A quotient within one part in 1e9 of a
+        // whole number is taken as that number. That is far above rounding error, and far below
+        // any difference a tube could show.
+        let diameters = length / (2.0 * radius);
+        let nearest = diameters.round();
+        let interior = if (diameters - nearest).abs() <= 1e-9 * nearest {
+            nearest
+        } else {
+            diameters.floor()
+        };
+        if interior > MAX_STATIONS || !interior.is_finite() {
             return Err(format!(
-                "x_segment_transform: segment must be horizontal (dz={})",
-                d.z
+                "skin_link_path: radius {radius} needs more than {MAX_STATIONS} stations"
             ));
         }
-        let seg_len = d.x.hypot(d.y);
-        if !seg_len.is_finite() || seg_len <= 1e-12 {
-            return Err("x_segment_transform: zero-length segment".into());
+
+        let gaps = interior as usize + 1;
+        let station = |i: usize| match i {
+            0 => start,
+            _ if i == gaps => end,
+            _ => start + span * (i as f64 / gaps as f64),
+        };
+        Ok((0..=gaps).map(station).collect())
+    }
+
+    /// X scale, rotation about Z in degrees, and translation that, applied in that order, lay the
+    /// mesh's X range along the horizontal segment from `a` to `b`.
+    ///
+    /// The point (lowest X, 0, 0) lands on `a`, so offsets in Y and Z from the local X axis are
+    /// kept and the mesh is not recentred. The segment may rise by at most 1e-9 of its length.
+    /// Fails for an empty mesh, a mesh without X extent, and a segment that is non-finite, has no
+    /// length or is not horizontal.
+    pub fn x_segment_transform(&self, a: Vec3, b: Vec3) -> Result<(f64, f64, Vec3), String> {
+        self.check_input("x_segment_transform", "segment ends", &[a, b])?;
+        let along = b - a;
+        let length = along.x.hypot(along.y);
+        let rise = along.z.abs();
+        let reach = a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+        if length.max(rise) <= 1e-12 * reach || along == Vec3::ZERO {
+            return Err("x_segment_transform: the segment has no length".into());
+        }
+        if !length.is_finite() || rise > 1e-9 * length {
+            return Err("x_segment_transform: the segment is not horizontal".into());
         }
         let bb = self.aabb();
-        let dx = bb.max.x - bb.min.x;
-        if !dx.is_finite() || dx <= 1e-12 {
-            return Err("x_segment_transform: mesh has zero X extent".into());
+        if !has_extent(bb.min.x, bb.max.x) {
+            return Err("x_segment_transform: the mesh has no extent in X".into());
         }
-        let k = seg_len / dx;
-        let yaw_rad = d.y.atan2(d.x);
-        let yaw_deg = yaw_rad.to_degrees();
-        let (sin_y, cos_y) = yaw_rad.sin_cos();
-        let x0 = k * bb.min.x;
-        let t = Vec3::new(a.x - x0 * cos_y, a.y - x0 * sin_y, a.z);
-        Ok((k, yaw_deg, t))
+        let scale = length / (bb.max.x - bb.min.x);
+        let start = scale * bb.min.x;
+        let shift = Vec3::new(
+            a.x - start * (along.x / length),
+            a.y - start * (along.y / length),
+            a.z,
+        );
+        if !scale.is_finite() || scale <= 0.0 || !shift.is_finite() {
+            return Err("x_segment_transform: the segment is out of range for this mesh".into());
+        }
+        Ok((scale, along.y.atan2(along.x).to_degrees(), shift))
     }
 
     pub(crate) fn clear_certs(&mut self) {
@@ -4166,13 +4372,17 @@ impl PolyMesh {
         Ok((out, map))
     }
 
-    /// Snap uniquely paired opposite selected vertices to plane symmetry across `axis` (#862).
+    /// Positions that make the `selected` vertices exact mirror pairs across the plane through the
+    /// origin perpendicular to `axis`, in selection order.
     ///
-    /// Follows Blender's `mesh_symmetry_snap_exec` (GPL-2.0-or-later) interpolation convention:
-    /// `factor = 0.0` keeps the negative side, `factor = 1.0` keeps the positive side, and
-    /// `factor = 0.5` averages both sides. Output follows `selected` order and leaves `self`
-    /// unchanged. Every selected vertex must match a unique opposite-side partner in the full
-    /// mesh within absolute distance `threshold`, and that partner must also be selected.
+    /// Two vertices are partners when one lies within `threshold` of the other's mirror image.
+    /// Both get the same shape, each on its own side: `factor` 0 takes it from the vertex on the
+    /// negative side, 1 from the positive one, and values between blend linearly. Values outside
+    /// that range extrapolate.
+    ///
+    /// Every selected vertex needs exactly one partner in the whole mesh, on the other side of
+    /// the plane and selected too. Anything else is an error, as are a repeated or missing index,
+    /// a bad axis, a negative threshold and non-finite input.
     pub fn symmetric_positions(
         &self,
         selected: &[usize],
@@ -4180,194 +4390,137 @@ impl PolyMesh {
         threshold: f64,
         factor: f64,
     ) -> Result<Vec<Vec3>, String> {
-        let axis_idx = match axis {
-            'x' | 'X' => 0usize,
-            'y' | 'Y' => 1usize,
-            'z' | 'Z' => 2usize,
-            _ => {
-                return Err(format!(
-                    "symmetric_positions: invalid axis '{axis}' (expected X, Y, or Z)"
-                ));
-            }
-        };
+        let slot = axis_slot(axis)
+            .ok_or_else(|| format!("symmetric_positions: axis must be x, y or z (got '{axis}')"))?;
         if !threshold.is_finite() || threshold < 0.0 {
             return Err(format!(
-                "symmetric_positions: threshold must be finite and non-negative (got {threshold})"
+                "symmetric_positions: threshold must be finite and not negative (got {threshold})"
             ));
         }
         if !factor.is_finite() {
             return Err("symmetric_positions: factor must be finite".into());
         }
-        let nv = self.verts.len();
-        for (vi, p) in self.verts.iter().enumerate() {
-            if !p.is_finite() {
-                return Err(format!(
-                    "symmetric_positions: vertex {vi} has non-finite position"
-                ));
+        self.check_finite_verts("symmetric_positions")?;
+        let mut is_selected = vec![false; self.verts.len()];
+        for &v in selected {
+            match is_selected.get_mut(v) {
+                Some(flag) if !*flag => *flag = true,
+                Some(_) => return Err(format!("symmetric_positions: vertex {v} is listed twice")),
+                None => return Err(format!("symmetric_positions: vertex {v} is out of range")),
             }
         }
-        let mut is_selected = vec![false; nv];
-        for &vi in selected {
-            if vi >= nv {
-                return Err(format!(
-                    "symmetric_positions: vertex index {vi} out of range (verts={nv})"
-                ));
-            }
-            if is_selected[vi] {
-                return Err(format!(
-                    "symmetric_positions: duplicate vertex index {vi} in selection"
-                ));
-            }
-            is_selected[vi] = true;
-        }
 
-        let reflect = |p: Vec3| -> Vec3 {
-            match axis_idx {
-                0 => Vec3::new(-p.x, p.y, p.z),
-                1 => Vec3::new(p.x, -p.y, p.z),
-                _ => Vec3::new(p.x, p.y, -p.z),
-            }
+        let height = |p: Vec3| p.to_array()[slot];
+        let mirror = |p: Vec3| {
+            let mut c = p.to_array();
+            c[slot] = -c[slot];
+            Vec3::from_array(c)
         };
-        let coord = |p: Vec3| -> f64 {
-            match axis_idx {
-                0 => p.x,
-                1 => p.y,
-                _ => p.z,
-            }
-        };
+        // Vertices by height, so that each partner search only visits a slab of the mesh.
+        let mut by_height: Vec<usize> = (0..self.verts.len()).collect();
+        by_height.sort_unstable_by(|&i, &j| {
+            height(self.verts[i]).total_cmp(&height(self.verts[j])).then(i.cmp(&j))
+        });
 
-        // Find unique symmetric partner in the full mesh for every selected vertex.
-        let mut partner: HashMap<usize, usize> = HashMap::with_capacity(selected.len());
-        for &vi in selected {
-            let mirrored = reflect(self.verts[vi]);
-            let mut found = None;
-            for (vj, &q) in self.verts.iter().enumerate() {
-                if vj == vi {
-                    continue;
-                }
-                if (q - mirrored).len() <= threshold {
-                    if found.is_some() {
+        let blend = |low: f64, high: f64| {
+            // Written so that equal inputs and both end factors come back exactly.
+            if factor == 1.0 { high } else { low + (high - low) * factor }
+        };
+        selected
+            .iter()
+            .map(|&v| {
+                let p = self.verts[v];
+                let target = mirror(p);
+                // The slab is a little wider than the threshold; the distance test decides.
+                let reach = threshold + 1e-12 * (threshold + height(target).abs());
+                let first = by_height
+                    .partition_point(|&i| height(self.verts[i]) < height(target) - reach);
+                let mut candidates = by_height[first..]
+                    .iter()
+                    .copied()
+                    .take_while(|&i| height(self.verts[i]) <= height(target) + reach)
+                    .filter(|&i| i != v && (self.verts[i] - target).len() <= threshold);
+                let partner = match (candidates.next(), candidates.next()) {
+                    (Some(only), None) => only,
+                    (Some(one), Some(other)) => {
                         return Err(format!(
-                            "symmetric_positions: vertex {vi} has ambiguous mirror neighbors within {threshold}"
-                        ));
+                            "symmetric_positions: vertex {v} could pair with {one} or {other}"
+                        ))
                     }
-                    found = Some(vj);
+                    (None, _) => {
+                        return Err(format!("symmetric_positions: vertex {v} has no mirror partner"))
+                    }
+                };
+                if !is_selected[partner] {
+                    return Err(format!(
+                        "symmetric_positions: vertex {v} pairs with {partner}, which is not selected"
+                    ));
                 }
-            }
-            let Some(vj) = found else {
-                return Err(format!(
-                    "symmetric_positions: vertex {vi} has no mirror partner within {threshold}"
-                ));
-            };
-            if !is_selected[vj] {
-                return Err(format!(
-                    "symmetric_positions: mirror partner {vj} of vertex {vi} is not selected"
-                ));
-            }
-            let ci = coord(self.verts[vi]);
-            let cj = coord(self.verts[vj]);
-            if ci * cj >= 0.0 {
-                return Err(format!(
-                    "symmetric_positions: paired vertices ({vi}, {vj}) do not lie on opposite sides of axis '{axis}'"
-                ));
-            }
-            partner.insert(vi, vj);
-        }
-        // Ensure mutual pairing (bijection).
-        for (&vi, &vj) in &partner {
-            if partner.get(&vj) != Some(&vi) {
-                return Err(format!(
-                    "symmetric_positions: asymmetric partner mapping between {vi} and {vj}"
-                ));
-            }
-        }
-
-        let mut out = Vec::with_capacity(selected.len());
-        for &vi in selected {
-            let vj = partner[&vi];
-            let pi = self.verts[vi];
-            let pj = self.verts[vj];
-            let snapped = if coord(pi) > 0.0 {
-                reflect(pj).lerp(pi, factor)
-            } else {
-                pi.lerp(reflect(pj), factor)
-            };
-            out.push(snapped);
-        }
-        Ok(out)
+                let q = self.verts[partner];
+                let positive = height(p) > 0.0;
+                let opposite = if positive { height(q) < 0.0 } else { height(p) < 0.0 && height(q) > 0.0 };
+                if !opposite {
+                    return Err(format!(
+                        "symmetric_positions: vertices {v} and {partner} are not on opposite sides"
+                    ));
+                }
+                // Distance is the same from either side, so the partner's own search finds `v`,
+                // and both evaluate the same blend.
+                let (low, high) = if positive { (mirror(q), p) } else { (target, q) };
+                let shared = Vec3::new(
+                    blend(low.x, high.x),
+                    blend(low.y, high.y),
+                    blend(low.z, high.z),
+                );
+                Ok(if positive { shared } else { mirror(shared) })
+            })
+            .collect()
     }
 
-    /// Project corners of one warped polygon (`>= 4` corners) toward its original Newell plane
-    /// anchored at its edge-length-weighted center, scaled by `factor` (#863).
+    /// Corners of a warped face moved toward its best plane, in the face's corner order.
     ///
-    /// Follows Blender's single-face planar projection (`BMO_planar_faces_exec` /
-    /// `BM_face_calc_center_median_weighted`, GPL-2.0-or-later). Corners within `1e-5` units of
-    /// the plane remain unchanged. Returns positions in face loop order and leaves `self` intact.
+    /// The plane is perpendicular to the Newell normal and passes through the plain mean of the
+    /// corners. With that mean the corner offsets sum to zero, so the move does not shift the
+    /// face as a whole. (For a quad, any weighting by edge length gives the same plane.) Each
+    /// corner moves along the normal by `factor` times its distance: 1 lands on the plane, 0
+    /// changes nothing. Fails for a missing face, one with fewer than four corners or without a
+    /// defined normal, and non-finite input.
     pub fn planar_face_positions(
         &self,
         face_idx: usize,
         factor: f64,
     ) -> Result<Vec<Vec3>, String> {
+        let face = self
+            .faces
+            .get(face_idx)
+            .ok_or_else(|| format!("planar_face_positions: face {face_idx} is out of range"))?;
         if !factor.is_finite() {
             return Err("planar_face_positions: factor must be finite".into());
         }
-        let Some(f) = self.faces.get(face_idx) else {
+        if face.verts.len() < 4 {
             return Err(format!(
-                "planar_face_positions: face index {face_idx} out of range (faces={})",
-                self.faces.len()
+                "planar_face_positions: face {face_idx} has fewer than four corners"
             ));
+        }
+        let corners = face
+            .verts
+            .iter()
+            .map(|&v| self.verts.get(v).copied().filter(|p| p.is_finite()))
+            .collect::<Option<Vec<Vec3>>>()
+            .ok_or_else(|| {
+                format!("planar_face_positions: face {face_idx} has a missing or non-finite corner")
+            })?;
+        let (Some(newell), _) = self.newell_and_perimeter(&face.verts) else {
+            return Err(format!("planar_face_positions: face {face_idx} has no defined normal"));
         };
-        let n = f.verts.len();
-        if n < 4 {
-            return Err(format!(
-                "planar_face_positions: face {face_idx} has {n} corners (requires >= 4)"
-            ));
-        }
-        for &vi in &f.verts {
-            if vi >= self.verts.len() || !self.verts[vi].is_finite() {
-                return Err(format!(
-                    "planar_face_positions: invalid vertex {vi} on face {face_idx}"
-                ));
-            }
-        }
-        let normal = self.face_normal(face_idx);
-        let n_len = normal.len();
-        if !n_len.is_finite() || n_len <= 1e-12 {
-            return Err(format!(
-                "planar_face_positions: face {face_idx} has degenerate normal"
-            ));
-        }
-        let unit_n = normal / n_len;
-
-        // Edge-length-weighted median center.
-        let mut center_sum = Vec3::ZERO;
-        let mut weight_sum = 0.0f64;
-        for i in 0..n {
-            let p_prev = self.verts[f.verts[(i + n - 1) % n]];
-            let p_curr = self.verts[f.verts[i]];
-            let p_next = self.verts[f.verts[(i + 1) % n]];
-            let w = (p_curr - p_prev).len() + (p_next - p_curr).len();
-            center_sum += p_curr * w;
-            weight_sum += w;
-        }
-        if !weight_sum.is_finite() || weight_sum <= 1e-12 {
-            return Err(format!(
-                "planar_face_positions: face {face_idx} has zero perimeter"
-            ));
-        }
-        let center = center_sum / weight_sum;
-
-        let mut out = Vec::with_capacity(n);
-        for &vi in &f.verts {
-            let p = self.verts[vi];
-            let dist = (p - center).dot(unit_n);
-            if dist.abs() <= 1e-5 {
-                out.push(p);
-            } else {
-                out.push(p - unit_n * (dist * factor));
-            }
-        }
-        Ok(out)
+        let normal = newell / newell.len();
+        // Offsets from the first corner keep precision far from the origin.
+        let base = corners[0];
+        let mean = corners.iter().fold(Vec3::ZERO, |sum, &p| sum + (p - base)) / corners.len() as f64;
+        Ok(corners
+            .iter()
+            .map(|&p| p - normal * ((p - base - mean).dot(normal) * factor))
+            .collect())
     }
 
     /// Unfold per-corner UVs onto an extrusion `wall_face` across its shared edge with `cap_face`
@@ -4873,219 +5026,45 @@ impl PolyMesh {
         Ok(out)
     }
 
-    /// Compute a read-only topology plan for reversing regular quad subdivision via `iterations`
-    /// alternating bipartite four-way fan dissolves while retaining `keep_vert` on every pass (#873).
+    /// Plan how to undo a regular quad refinement, from connectivity alone.
     ///
-    /// Two passes undo one Catmull-Clark refinement step in topology. Input mesh must be a single
-    /// closed, consistently oriented, bipartite quad shell where every dissolved vertex has a
-    /// regular 4-quad fan. Leaves `self` unchanged.
+    /// On a closed quad surface whose vertices alternate between two classes, each pass drops the
+    /// class without `keep_vert` and merges the four quads around every dropped vertex into one.
+    /// The result is turned by 45 degrees, so two passes undo one Catmull-Clark level. Nothing is
+    /// moved or changed here; the plan lists the survivors of each pass and the final quads.
+    ///
+    /// The surface must be one closed, consistently wound piece of quads containing `keep_vert`,
+    /// before and after every pass, and every dropped vertex must have exactly four quads around
+    /// it. With zero passes the input quads come back, and the two classes are not required.
     pub fn unsubdivide_plan(
         &self,
         keep_vert: usize,
         iterations: usize,
     ) -> Result<UnsubdividePlan, String> {
         if self.faces.is_empty() {
-            return Err("unsubdivide_plan: mesh has no faces".into());
+            return Err("unsubdivide_plan: empty mesh".into());
         }
-        let mut quads: Vec<[usize; 4]> = Vec::with_capacity(self.faces.len());
-        for (fi, f) in self.faces.iter().enumerate() {
-            if f.verts.len() != 4 {
+        let vert_count = self.verts.len();
+        let mut quads = Vec::with_capacity(self.faces.len());
+        for (fi, face) in self.faces.iter().enumerate() {
+            let quad = <[usize; 4]>::try_from(face.verts.as_slice())
+                .map_err(|_| format!("unsubdivide_plan: face {fi} is not a quad"))?;
+            if has_repeat(&quad) || quad.iter().any(|&v| v >= vert_count) {
                 return Err(format!(
-                    "unsubdivide_plan: face {fi} is not a quad ({} corners)",
-                    f.verts.len()
+                    "unsubdivide_plan: face {fi} repeats a vertex or refers to a missing one"
                 ));
             }
-            let q = [f.verts[0], f.verts[1], f.verts[2], f.verts[3]];
-            for i in 0..4 {
-                if q[i] >= self.verts.len() {
-                    return Err(format!(
-                        "unsubdivide_plan: vertex {} out of range on face {fi}",
-                        q[i]
-                    ));
-                }
-                if q[i + 1..].contains(&q[i]) {
-                    return Err(format!(
-                        "unsubdivide_plan: repeated vertex {} on face {fi}",
-                        q[i]
-                    ));
-                }
-            }
-            quads.push(q);
+            quads.push(quad);
         }
 
-        let validate_closed_quad_shell = |qs: &[[usize; 4]]| -> Result<Vec<usize>, String> {
-            if qs.is_empty() {
-                return Err("unsubdivide_plan: quad shell became empty".into());
-            }
-            let adj = EdgeAdjacency::from_loops(qs.iter().map(|q| q.as_slice()));
-            let rep = adj.surface_report()?;
-            if rep.boundary_edges > 0
-                || rep.inconsistent_edges > 0
-                || rep.overused_edges > 0
-                || !rep.disconnected_fans.is_empty()
-            {
-                return Err(format!(
-                    "unsubdivide_plan: not a closed oriented manifold quad shell (B={}, IW={}, OV={}, P={})",
-                    rep.boundary_edges,
-                    rep.inconsistent_edges,
-                    rep.overused_edges,
-                    rep.disconnected_fans.len()
-                ));
-            }
-            let mut active: Vec<usize> = qs.iter().flat_map(|q| q.iter().copied()).collect();
-            active.sort_unstable();
-            active.dedup();
-            // Verify single connected component via BFS over quad edges.
-            let mut nbrs: HashMap<usize, Vec<usize>> = HashMap::with_capacity(active.len());
-            for q in qs {
-                for i in 0..4 {
-                    let a = q[i];
-                    let b = q[(i + 1) % 4];
-                    nbrs.entry(a).or_default().push(b);
-                    nbrs.entry(b).or_default().push(a);
-                }
-            }
-            let mut visited: std::collections::HashSet<usize> =
-                std::collections::HashSet::with_capacity(active.len());
-            let mut stack = vec![active[0]];
-            visited.insert(active[0]);
-            while let Some(u) = stack.pop() {
-                if let Some(ns) = nbrs.get(&u) {
-                    for &w in ns {
-                        if visited.insert(w) {
-                            stack.push(w);
-                        }
-                    }
-                }
-            }
-            if visited.len() != active.len() {
-                return Err("unsubdivide_plan: input must be a single connected quad shell".into());
-            }
-            Ok(active)
-        };
-
-        let mut active = validate_closed_quad_shell(&quads)?;
-        if !active.contains(&keep_vert) {
-            return Err(format!(
-                "unsubdivide_plan: keep_vert {keep_vert} is not on the quad shell"
-            ));
+        let mut survivors = Vec::new();
+        for _ in 0..iterations {
+            let class = two_colour_quads(&quads, vert_count, keep_vert)?;
+            quads = merge_around_removed(&quads, &class)?;
+            survivors.push((0..vert_count).filter(|&v| class[v] == Some(true)).collect());
         }
-
-        let mut survivors = Vec::with_capacity(iterations);
-        for pass in 0..iterations {
-            // 2-color the bipartite quad graph starting from `keep_vert` (color 0 = keep, 1 = remove).
-            let mut nbrs: HashMap<usize, Vec<usize>> = HashMap::with_capacity(active.len());
-            for q in &quads {
-                for i in 0..4 {
-                    let a = q[i];
-                    let b = q[(i + 1) % 4];
-                    nbrs.entry(a).or_default().push(b);
-                    nbrs.entry(b).or_default().push(a);
-                }
-            }
-            let mut color: HashMap<usize, u8> = HashMap::with_capacity(active.len());
-            let mut queue = std::collections::VecDeque::new();
-            color.insert(keep_vert, 0);
-            queue.push_back(keep_vert);
-            while let Some(u) = queue.pop_front() {
-                let c = color[&u];
-                if let Some(ns) = nbrs.get(&u) {
-                    for &w in ns {
-                        if let Some(&wc) = color.get(&w) {
-                            if wc == c {
-                                return Err(format!(
-                                    "unsubdivide_plan: quad shell is not bipartite at pass {pass}"
-                                ));
-                            }
-                        } else {
-                            color.insert(w, 1 - c);
-                            queue.push_back(w);
-                        }
-                    }
-                }
-            }
-            if color.len() != active.len() {
-                return Err(format!(
-                    "unsubdivide_plan: disconnected vertex during coloring at pass {pass}"
-                ));
-            }
-
-            // For each color-1 vertex `r`, collect `(out_neighbor -> in_neighbor)` transitions from
-            // every incident quad `[r, out_v, opp_v, in_v]`.
-            let mut transitions: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-            for q in &quads {
-                for i in 0..4 {
-                    let r = q[i];
-                    if color[&r] == 1 {
-                        let out_v = q[(i + 1) % 4];
-                        let in_v = q[(i + 3) % 4];
-                        transitions.entry(r).or_default().push((out_v, in_v));
-                    }
-                }
-            }
-
-            let mut next_quads = Vec::with_capacity(transitions.len());
-            for (&r, pairs) in &transitions {
-                if pairs.len() != 4 {
-                    return Err(format!(
-                        "unsubdivide_plan: vertex {r} has valence {} (expected 4) at pass {pass}",
-                        pairs.len()
-                    ));
-                }
-                let mut next_map: HashMap<usize, usize> = HashMap::with_capacity(4);
-                for &(a, b) in pairs {
-                    if a == b || next_map.insert(a, b).is_some() {
-                        return Err(format!(
-                            "unsubdivide_plan: irregular fan around vertex {r} at pass {pass}"
-                        ));
-                    }
-                }
-                // Walk the 4-cycle starting at the smallest surviving neighbor for determinism.
-                let start = *next_map.keys().min().ok_or_else(|| {
-                    format!("unsubdivide_plan: empty fan around vertex {r} at pass {pass}")
-                })?;
-                let mut ring = [0usize; 4];
-                let mut cur = start;
-                for slot in &mut ring {
-                    *slot = cur;
-                    cur = *next_map.get(&cur).ok_or_else(|| {
-                        format!(
-                            "unsubdivide_plan: broken fan around vertex {r} at pass {pass}"
-                        )
-                    })?;
-                }
-                if cur != start {
-                    return Err(format!(
-                        "unsubdivide_plan: fan around vertex {r} does not form a 4-cycle at pass {pass}"
-                    ));
-                }
-                for i in 0..4 {
-                    if ring[i + 1..].contains(&ring[i]) {
-                        return Err(format!(
-                            "unsubdivide_plan: collapsed quad around vertex {r} at pass {pass}"
-                        ));
-                    }
-                }
-                next_quads.push(ring);
-            }
-
-            let mut pass_survivors: Vec<usize> = active
-                .iter()
-                .copied()
-                .filter(|v| color[v] == 0)
-                .collect();
-            pass_survivors.sort_unstable();
-            let validated_active = validate_closed_quad_shell(&next_quads)?;
-            if validated_active != pass_survivors {
-                return Err(format!(
-                    "unsubdivide_plan: surviving vertices mismatch closed shell at pass {pass}"
-                ));
-            }
-            survivors.push(pass_survivors);
-            active = validated_active;
-            quads = next_quads;
-        }
-
+        // Each pass checked its input; this checks the last result, or the input of zero passes.
+        check_quad_surface(&quads, vert_count, keep_vert)?;
         Ok(UnsubdividePlan { survivors, quads })
     }
 
@@ -5822,7 +5801,7 @@ mod triangulation_tests {
         fn ref_weld(verts: &[Vec3], tol: f64) -> (Vec<Vec3>, Vec<usize>) {
             let tol_sq = tol * tol;
             let mut order: Vec<usize> = (0..verts.len()).collect();
-            order.sort_unstable_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
                 verts[a]
                     .x
                     .total_cmp(&verts[b].x)

@@ -1,202 +1,158 @@
-//! Topology edge-fan splitting with vertex ancestry (#860).
+//! Cuts a closed surface open along chosen edges by duplicating vertices.
 
-use crate::invariants::MeshInvariants;
 use crate::mesh::{edge_key, PolyMesh};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Result of [`split_edge_fans`]: an open mesh whose selected edges have been split by duplicating
-/// vertex fans, plus the original source vertex index for every output vertex.
+/// Output of [`split_edge_fans`].
 #[derive(Debug, Clone)]
 pub struct EdgeFanSplit {
+    /// The opened surface, with the same faces in the same order as the input.
     pub mesh: PolyMesh,
-    /// Original vertex index in the input mesh for each vertex in [`Self::mesh`].
+    /// For every output vertex, the input vertex it copies.
     pub source_vertices: Vec<usize>,
 }
 
-struct Dsu {
-    parent: Vec<usize>,
+/// One face corner at a vertex: the face, the neighbour its loop comes from and the one it goes to.
+#[derive(Clone, Copy)]
+struct Corner {
+    face: usize,
+    from: usize,
+    to: usize,
 }
 
-impl Dsu {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
+/// Cut a closed surface open along `edges`, without moving anything.
+///
+/// The ring of faces around a vertex is cut at every chosen edge that ends there. If that leaves
+/// several groups of faces, the group with the lowest-numbered face keeps the vertex and every
+/// other group gets a copy of it. A vertex where only one chosen edge ends stays whole. Copies
+/// follow the original vertices, ordered by source vertex and then by the lowest face of the group.
+///
+/// Naming an edge twice, in either direction, is harmless.
+///
+/// # Errors
+/// Fails if the input is empty, open, inconsistently wound or non-manifold, if an edge does not
+/// exist, or if a chosen edge would stay closed at both ends.
+pub fn split_edge_fans(mesh: &PolyMesh, edges: &[(usize, usize)]) -> Result<EdgeFanSplit, String> {
+    check_closed(mesh)?;
+    let mut rings: BTreeMap<usize, Vec<Corner>> = BTreeMap::new();
+    let mut chosen: HashSet<(usize, usize)> = HashSet::with_capacity(edges.len());
+    for &(u, v) in edges {
+        if u == v || u >= mesh.verts.len() || v >= mesh.verts.len() {
+            return Err(format!("split edges: ({u}, {v}) is not a valid edge"));
         }
+        chosen.insert(edge_key(u, v));
+        rings.entry(u).or_default();
+        rings.entry(v).or_default();
     }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let p = self.parent[x];
-            self.parent[x] = self.parent[p];
-            x = p;
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            if ra < rb {
-                self.parent[rb] = ra;
-            } else {
-                self.parent[ra] = rb;
+    let mut edge_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(chosen.len());
+    for (face, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for (i, v) in f.verts.iter().enumerate() {
+            let (from, to) = (f.verts[(i + n - 1) % n], f.verts[(i + 1) % n]);
+            if let Some(ring) = rings.get_mut(v) {
+                ring.push(Corner { face, from, to });
+            }
+            let key = edge_key(*v, to);
+            if chosen.contains(&key) {
+                edge_faces.entry(key).or_default().push(face);
             }
         }
     }
-}
-
-/// Split a closed, consistently oriented manifold mesh along `edges` by duplicating only the
-/// vertex fans separated by the selected edges (#860).
-///
-/// Unselected edges keep their shared vertices connected. For each original vertex, its first
-/// fan (by earliest incident face order) retains the original vertex index; additional fans are
-/// appended in deterministic order and recorded in [`EdgeFanSplit::source_vertices`].
-///
-/// Returns an error if the input is not a closed oriented manifold, if any selected edge does not
-/// exist on the mesh, or if any selected edge cannot be opened solely by duplicating vertices
-/// (such as an isolated edge inside a closed surface).
-pub fn split_edge_fans(mesh: &PolyMesh, edges: &[(usize, usize)]) -> Result<EdgeFanSplit, String> {
-    if mesh.verts.is_empty() || mesh.faces.is_empty() {
-        return Err("split_edge_fans: mesh is empty".into());
-    }
-    let inv = MeshInvariants::compute(mesh);
-    if !inv.watertight
-        || !inv.consistent_winding
-        || inv.boundary_edges > 0
-        || inv.non_manifold_edges > 0
-        || inv.non_manifold_verts > 0
+    if let Some((u, v)) = edges
+        .iter()
+        .find(|&&(u, v)| !edge_faces.contains_key(&edge_key(u, v)))
     {
         return Err(format!(
-            "split_edge_fans: input must be a closed oriented manifold (B={}, NM={}, NMV={}, CW={})",
-            inv.boundary_edges, inv.non_manifold_edges, inv.non_manifold_verts, inv.consistent_winding
+            "split edges: ({u}, {v}) is not an edge of the mesh"
         ));
     }
 
-    let nv = mesh.verts.len();
-    // Map each face corner `(fi, ci)` to a dense corner id `0..total_corners`, and map each
-    // directed half-edge `(u, v)` to `(fi, corner_u, corner_v)`.
-    let mut face_corner_base = Vec::with_capacity(mesh.faces.len());
-    let mut total_corners = 0usize;
-    type HalfEdge = (usize, usize, usize);
-    let mut half_edge: HashMap<(usize, usize), HalfEdge> = HashMap::new();
-    let mut undirected_pairs: HashMap<(usize, usize), (HalfEdge, HalfEdge)> = HashMap::new();
-
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let base = total_corners;
-        face_corner_base.push(base);
-        let n = f.verts.len();
-        if n < 3 {
-            return Err(format!("split_edge_fans: face {fi} has fewer than 3 corners"));
-        }
-        total_corners += n;
-        for ci in 0..n {
-            let u = f.verts[ci];
-            let v = f.verts[(ci + 1) % n];
-            if u == v || u >= nv || v >= nv {
-                return Err(format!("split_edge_fans: invalid edge ({u}, {v}) on face {fi}"));
-            }
-            let cu = base + ci;
-            let cv = base + (ci + 1) % n;
-            if half_edge.insert((u, v), (fi, cu, cv)).is_some() {
-                return Err(format!("split_edge_fans: duplicate directed edge ({u}, {v})"));
-            }
-        }
-    }
-
-    for (&(u, v), &left) in &half_edge {
-        if u < v {
-            let Some(&right) = half_edge.get(&(v, u)) else {
-                return Err(format!("split_edge_fans: edge ({u}, {v}) is not closed"));
-            };
-            // `left` is (f_l, c_u_l, c_v_l); `right` is (f_r, c_v_r, c_u_r).
-            undirected_pairs.insert((u, v), (left, right));
-        }
-    }
-
-    let mut selected: HashSet<(usize, usize)> = HashSet::with_capacity(edges.len());
-    for &(u, v) in edges {
-        if u == v || u >= nv || v >= nv {
-            return Err(format!(
-                "split_edge_fans: edge ({u}, {v}) is out of range or degenerate"
-            ));
-        }
-        let key = edge_key(u, v);
-        if !undirected_pairs.contains_key(&key) {
-            return Err(format!(
-                "split_edge_fans: edge ({u}, {v}) does not exist on mesh"
-            ));
-        }
-        selected.insert(key);
-    }
-
-    // Union corners across every UNSELECTED edge.
-    let mut dsu = Dsu::new(total_corners);
-    for (&key, &(left, right)) in &undirected_pairs {
-        if selected.contains(&key) {
-            continue;
-        }
-        // left: u -> v at (cu_l, cv_l); right: v -> u at (cv_r, cu_r).
-        dsu.union(left.1, right.2);
-        dsu.union(left.2, right.1);
-    }
-
-    // Verify every selected edge is actually opened (at least one endpoint split into 2 fans).
-    for &key in &selected {
-        let (left, right) = undirected_pairs[&key];
-        let same_u = dsu.find(left.1) == dsu.find(right.2);
-        let same_v = dsu.find(left.2) == dsu.find(right.1);
-        if same_u && same_v {
-            return Err(format!(
-                "split_edge_fans: edge ({}, {}) cannot be split solely by duplicating vertices",
-                key.0, key.1
-            ));
-        }
-    }
-
-    // Assign new vertex indices: for each original vertex `v`, its first fan (smallest corner id)
-    // retains original index `v`, and extra fans are appended in ascending `(v, root)` order.
-    let mut vert_roots: Vec<Vec<usize>> = vec![Vec::new(); nv];
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let base = face_corner_base[fi];
-        for (ci, &v) in f.verts.iter().enumerate() {
-            let root = dsu.find(base + ci);
-            if !vert_roots[v].contains(&root) {
-                vert_roots[v].push(root);
-            }
-        }
-    }
-
-    let mut root_to_vid: HashMap<usize, usize> = HashMap::new();
-    let mut new_verts = mesh.verts.clone();
-    let mut source_vertices: Vec<usize> = (0..nv).collect();
-
-    for (v, roots) in vert_roots.iter().enumerate() {
-        for (k, &root) in roots.iter().enumerate() {
-            if k == 0 {
-                root_to_vid.insert(root, v);
-            } else {
-                let new_id = new_verts.len();
-                new_verts.push(mesh.verts[v]);
-                source_vertices.push(v);
-                root_to_vid.insert(root, new_id);
-            }
-        }
-    }
-
     let mut out = mesh.clone();
-    out.verts = new_verts;
-    for (fi, f) in out.faces.iter_mut().enumerate() {
-        let base = face_corner_base[fi];
-        for (ci, v_slot) in f.verts.iter_mut().enumerate() {
-            let root = dsu.find(base + ci);
-            *v_slot = root_to_vid[&root];
+    out.clear_certs();
+    let mut source_vertices: Vec<usize> = (0..mesh.verts.len()).collect();
+    for (&v, ring) in &rings {
+        for group in groups_around(ring, |w| chosen.contains(&edge_key(v, w)))
+            .iter()
+            .skip(1)
+        {
+            let copy = out.add_vert(mesh.verts[v]);
+            source_vertices.push(v);
+            for &face in group {
+                for corner in &mut out.faces[face].verts {
+                    if *corner == v {
+                        *corner = copy;
+                    }
+                }
+            }
         }
     }
-    out.clear_certs();
 
+    for &(u, v) in edges {
+        // The edge is open if its two faces no longer share both of its ends.
+        let ends = |face: usize| {
+            let end = |source: usize| {
+                let corner = mesh.faces[face].verts.iter().position(|&w| w == source);
+                corner.map(|c| out.faces[face].verts[c])
+            };
+            (end(u), end(v))
+        };
+        let faces = &edge_faces[&edge_key(u, v)];
+        if faces.iter().all(|&f| ends(f) == ends(faces[0])) {
+            return Err(format!(
+                "split edges: cutting only ({u}, {v}) opens nothing; the cut must continue at one of its ends"
+            ));
+        }
+    }
     Ok(EdgeFanSplit {
         mesh: out,
         source_vertices,
     })
+}
+
+/// Fail unless `mesh` is a closed, consistently wound 2-manifold.
+fn check_closed(mesh: &PolyMesh) -> Result<(), String> {
+    if mesh.faces.is_empty() {
+        return Err("split edges: the mesh is empty".into());
+    }
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let mut corners = f.verts.to_vec();
+        corners.sort_unstable();
+        corners.dedup();
+        if corners.len() < 3 || corners.len() != f.verts.len() {
+            return Err(format!("split edges: face {fi} is degenerate"));
+        }
+        if corners.last().is_some_and(|&v| v >= mesh.verts.len()) {
+            return Err(format!(
+                "split edges: face {fi} uses a vertex that does not exist"
+            ));
+        }
+    }
+    let report = mesh.build_adjacency().surface_report()?;
+    if report.boundary_edges + report.inconsistent_edges + report.overused_edges > 0
+        || !report.disconnected_fans.is_empty()
+    {
+        return Err("split edges: the mesh must be a closed, consistently wound manifold".into());
+    }
+    Ok(())
+}
+
+/// Groups of faces left after cutting the closed `ring` at every neighbour for which `is_cut`
+/// holds, ordered by their lowest face.
+fn groups_around(ring: &[Corner], is_cut: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
+    let entering: HashMap<usize, Corner> = ring.iter().map(|c| (c.from, *c)).collect();
+    // Start just after a cut, so that no group wraps around the end of the walk.
+    let Some(start) = ring.iter().find(|c| is_cut(c.from)) else {
+        return Vec::new();
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut at = *start;
+    for _ in 0..ring.len() {
+        match groups.last_mut() {
+            Some(group) if !is_cut(at.from) => group.push(at.face),
+            _ => groups.push(vec![at.face]),
+        }
+        at = entering[&at.to];
+    }
+    groups.sort_by_key(|g| g.iter().copied().min());
+    groups
 }

@@ -1,6 +1,8 @@
-//! Clean-room precision bevel APIs for uniform offset clamping, profiled superellipse
-//! edge and vertex bevels, per-strip/sector material inheritance, and UV-island-preserving
-//! chart sampling (`#833`, `#834`, `#837`).
+//! Bevels with a chosen size measure and profile, on explicit edges or vertices.
+//!
+//! One size applies to the whole selection and can be clamped to where bevels would touch.
+//! Strips and corner patches take materials from the faces they replace, and
+//! [`VertexCapCharts`] samples UVs and colours for them without mixing UV islands.
 
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::boolean::{check_self_intersections, OverlapCheck, SELF_INTERSECTION_BUDGET};
@@ -8,6 +10,7 @@ use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::PI;
 
@@ -403,173 +406,108 @@ impl VertexCapCharts {
         f.colors.first().copied().unwrap_or([1.0; 4])
     }
 
-    /// Project point `p` onto the infinite line passing through edge `(u, v)`.
-    fn snap_to_edge_line(&self, u: usize, v: usize, p: Vec3) -> Vec3 {
-        let a = self.verts[u];
-        let ab = self.verts[v] - a;
-        let len_sq = ab.len_sq();
-        if len_sq <= 1e-24 {
-            return a;
-        }
-        let t = (p - a).dot(ab) / len_sq;
-        a + ab * t
-    }
-
-    /// Sample donor faces, UVs, and RGBA colors for an ordered sequence of strip quads across
-    /// source edge `(u, v)`.
+    /// Sample UVs and colours for the quads across one bevelled edge `(u, v)`.
     ///
-    /// Rejects non-manifold/missing edges, empty quad lists, and disconnected strip rails.
-    /// Across UV seams, loops bordering the seam rail snap to the original edge before sampling
-    /// their half's donor chart; across continuous edges with odd segment counts, the middle quad
-    /// samples each side from its respective adjacent face.
+    /// `quads` lists them in order across the strip, from either side. Corners 0 and 3 of a quad
+    /// lie on one long side and corners 1 and 2 on the other, and neighbours share a long side.
+    ///
+    /// The half of the strip nearer to a face takes that face as its source; the middle quad of
+    /// an odd count takes the lower-numbered one. Across a continuous edge the middle quad samples
+    /// each long side from the face on that side. At a UV seam every quad samples its own source
+    /// only, and the long sides where the source changes sample the original edge, where both
+    /// charts end.
+    ///
+    /// # Errors
+    /// Fails if there are no quads, if the edge does not have exactly two faces, or if consecutive
+    /// quads do not share a long side.
     pub fn strip_samples(
         &self,
         u: usize,
         v: usize,
         quads: &[[Vec3; 4]],
     ) -> Result<Vec<StripSample>, String> {
+        let Some(&[f0, f1]) = self.edge_faces.get(&edge_key(u, v)).map(|f| f.as_slice()) else {
+            return Err(format!("strip_samples: edge ({u}, {v}) does not have two faces"));
+        };
         if quads.is_empty() {
-            return Err("strip_samples: empty quad list".into());
+            return Err("strip_samples: no quads".into());
         }
-        let Some(inc) = self.edge_faces.get(&edge_key(u, v)) else {
-            return Err(format!("strip_samples: edge ({u}, {v}) not found in mesh"));
-        };
-        if inc.len() != 2 {
-            return Err(format!(
-                "strip_samples: edge ({u}, {v}) is not manifold (incident={})",
-                inc.len()
-            ));
+        if quads.iter().flatten().any(|p| !p.is_finite()) {
+            return Err("strip_samples: a quad corner is not finite".into());
         }
-        let rail_tol = 1e-4 * self.scale;
-        let n = quads.len();
+        let (pu, pv) = (self.verts[u], self.verts[v]);
+        let count = quads.len();
 
-        // Detect forward rail continuity (q[s][1]==q[s+1][0], q[s][2]==q[s+1][3]) or reversed.
-        let mut forward_ok = true;
-        let mut reverse_ok = true;
-        if n > 1 {
-            for s in 0..(n - 1) {
-                let fwd = (quads[s][1] - quads[s + 1][0]).len() <= rail_tol
-                    && (quads[s][2] - quads[s + 1][3]).len() <= rail_tol;
-                let rev = (quads[s][0] - quads[s + 1][1]).len() <= rail_tol
-                    && (quads[s][3] - quads[s + 1][2]).len() <= rail_tol;
-                forward_ok &= fwd;
-                reverse_ok &= rev;
-            }
-            if !forward_ok && !reverse_ok {
-                return Err("strip_samples: broken strip rail between consecutive quads".into());
-            }
-        }
-        let reversed = n > 1 && !forward_ok && reverse_ok;
+        // `near` holds the two corners of the long side where the strip enters a quad.
+        let tol = 1e-6 * (pv - pu).len();
+        let sides = [[0, 3], [1, 2]];
+        let shared = |p: &[Vec3; 4], q: &[Vec3; 4], out: usize| {
+            let ([a, b], [c, d]) = (sides[out], sides[1 - out]);
+            (p[a] - q[c]).len() <= tol && (p[b] - q[d]).len() <= tol
+        };
+        let Some(far) = [1, 0]
+            .into_iter()
+            .find(|&far| quads.windows(2).all(|w| shared(&w[0], &w[1], far)))
+        else {
+            return Err("strip_samples: consecutive quads do not share a long side".into());
+        };
+        let near = 1 - far;
 
-        // Identify which outer rail lies closer to inc[0] vs inc[1].
-        let (start_a, start_b) = if reversed {
-            (quads[0][1], quads[0][2])
-        } else {
-            (quads[0][0], quads[0][3])
-        };
-        let (end_a, end_b) = if reversed {
-            (quads[n - 1][0], quads[n - 1][3])
-        } else {
-            (quads[n - 1][1], quads[n - 1][2])
-        };
-        let start_mid = (start_a + start_b) * 0.5;
-        let end_mid = (end_a + end_b) * 0.5;
+        // Going from the strip's start to its end leads away from the face it starts beside.
+        let middle = |q: &[Vec3; 4], side: usize| (q[sides[side][0]] + q[sides[side][1]]) * 0.5;
+        let along = middle(&quads[0], near) - middle(&quads[count - 1], far);
+        let starts_at_f0 =
+            along.dot(self.inward_from_edge(f0, u, v) - self.inward_from_edge(f1, u, v)) >= 0.0;
+        let (start, end) = if starts_at_f0 { (f0, f1) } else { (f1, f0) };
 
-        let plane_dist = |fi: usize, p: Vec3| -> f64 {
-            let c = &self.charts[fi];
-            (p - c.origin).dot(c.normal).abs()
+        let source = |s: usize| match (2 * s + 1).cmp(&count) {
+            Ordering::Less => start,
+            Ordering::Equal => start.min(end),
+            Ordering::Greater => end,
         };
-        let d_keep = plane_dist(inc[0], start_mid) + plane_dist(inc[1], end_mid);
-        let d_swap = plane_dist(inc[1], start_mid) + plane_dist(inc[0], end_mid);
-        let (f_start, f_end) = if d_keep <= d_swap {
-            (inc[0], inc[1])
-        } else {
-            (inc[1], inc[0])
-        };
-
-        let is_seam = !self.edge_is_uv_continuous(u, v);
-        let mid_idx = n / 2;
-        let mid_face = f_start.min(f_end);
-        // The rail index (0..=n) where f_start transitions to f_end.
-        let seam_rail_after = if n % 2 == 1 {
-            if mid_face == f_start {
-                mid_idx + 1
-            } else {
-                mid_idx
-            }
-        } else {
-            n / 2
-        };
-
-        let mut out = Vec::with_capacity(n);
-        for (s, q) in quads.iter().enumerate() {
-            let is_mid_odd = n % 2 == 1 && s == mid_idx;
-            let donor = if s < n / 2 {
-                f_start
-            } else if s >= n.div_ceil(2) {
-                f_end
-            } else {
-                mid_face
-            };
-            // Corner 0 and 3 sit on rail `s` (or `s+1` if reversed); 1 and 2 on rail `s+1` (or `s`).
-            let corner_rail = |k: usize| -> usize {
-                let on_start = k == 0 || k == 3;
-                if reversed {
-                    if on_start { s + 1 } else { s }
-                } else if on_start {
-                    s
+        let seam = !self.edge_is_uv_continuous(u, v);
+        let samples = quads.iter().enumerate().map(|(s, quad)| {
+            let face = source(s);
+            let is_middle = 2 * s + 1 == count;
+            let before = if s == 0 { start } else { source(s - 1) };
+            let after = if s + 1 == count { end } else { source(s + 1) };
+            // Where each corner is sampled, and in which face.
+            let place = |corner: usize| {
+                let on_near_side = sides[near].contains(&corner);
+                let beyond = if on_near_side { before } else { after };
+                if seam && beyond != face {
+                    (face, nearest_on_segment(quad[corner], pu, pv))
+                } else if !seam && is_middle {
+                    (if on_near_side { start } else { end }, quad[corner])
                 } else {
-                    s + 1
+                    (face, quad[corner])
                 }
             };
+            let (uvs, colors) = self.sample_corners((0..4).map(place));
+            StripSample { face, uvs, colors }
+        });
+        Ok(samples.collect())
+    }
 
-            let mut uvs = if self.has_uvs {
-                Vec::with_capacity(4)
-            } else {
-                Vec::new()
-            };
-            let mut colors = if self.has_colors {
-                Vec::with_capacity(4)
-            } else {
-                Vec::new()
-            };
+    /// Direction in the plane of face `fi` that leads from its edge `(u, v)` into the face.
+    fn inward_from_edge(&self, fi: usize, u: usize, v: usize) -> Vec3 {
+        let ring = &self.faces[fi].verts;
+        let forward = (0..ring.len()).any(|i| ring[i] == u && ring[(i + 1) % ring.len()] == v);
+        let edge = (self.verts[v] - self.verts[u]).normalized();
+        self.charts[fi].normal.cross(if forward { edge } else { -edge })
+    }
 
-            for (k, &pt) in q.iter().enumerate() {
-                let rail_idx = corner_rail(k);
-                let (sample_face, sample_pt) = if is_seam {
-                    let pt_used = if rail_idx == seam_rail_after {
-                        self.snap_to_edge_line(u, v, pt)
-                    } else {
-                        pt
-                    };
-                    (donor, pt_used)
-                } else if is_mid_odd {
-                    let f_side = if rail_idx == s {
-                        if reversed { f_end } else { f_start }
-                    } else if reversed {
-                        f_start
-                    } else {
-                        f_end
-                    };
-                    (f_side, pt)
-                } else {
-                    (donor, pt)
-                };
-
-                if self.has_uvs {
-                    uvs.push(self.sample_uv(sample_face, sample_pt));
-                }
-                if self.has_colors {
-                    colors.push(self.sample_color(sample_face, sample_pt));
-                }
-            }
-            out.push(StripSample {
-                face: donor,
-                uvs,
-                colors,
-            });
-        }
-        Ok(out)
+    /// Sample UVs and colours at `(face, point)` places. A layer the mesh lacks gives an empty list.
+    fn sample_corners(
+        &self,
+        places: impl Iterator<Item = (usize, Vec3)> + Clone,
+    ) -> (Vec<[f32; 2]>, Vec<[f32; 4]>) {
+        let uvs = places.clone().filter(|_| self.has_uvs);
+        let colors = places.filter(|_| self.has_colors);
+        (
+            uvs.map(|(face, p)| self.sample_uv(face, p)).collect(),
+            colors.map(|(face, p)| self.sample_color(face, p)).collect(),
+        )
     }
 
     /// Classify each selected edge for UV seams and propagate independent sampling across
@@ -627,83 +565,83 @@ impl VertexCapCharts {
         })
     }
 
-    /// Average UV samples at welded output vertices when their originating source corners
-    /// belonged to the same UV island (within per-coordinate threshold `1e-4`), keeping
-    /// distinct UV islands separate.
+    /// Make the UVs of corners that share an output vertex equal where they come from one UV island.
     ///
-    /// Rejects non-finite UVs, out-of-range faces/vertices, and conflicting `src_vert` origins
-    /// sharing the same `out_vert`.
+    /// Two corners of an output vertex belong together if the original UVs of their source vertex,
+    /// each in its own source face, differ by at most 0.0001 per coordinate. In input order, every
+    /// corner joins the first earlier subset whose first member it matches, or starts a new one.
+    /// Each subset gets its mean UV.
+    ///
+    /// # Errors
+    /// Fails without changing anything if a UV is not finite, if a source face does not exist or
+    /// does not contain the source vertex, or if one output vertex has two source vertices.
     pub fn merge_corner_uvs(&self, corners: &mut [BevelUvCorner]) -> Result<(), String> {
-        let mut by_out: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (idx, c) in corners.iter().enumerate() {
-            if !c.uv[0].is_finite() || !c.uv[1].is_finite() {
-                return Err(format!("merge_corner_uvs: non-finite UV at index {idx}"));
-            }
-            if c.src_face >= self.faces.len() {
-                return Err(format!(
-                    "merge_corner_uvs: source face {} out of range",
-                    c.src_face
-                ));
-            }
-            if !self.faces[c.src_face].verts.contains(&c.src_vert) {
-                return Err(format!(
-                    "merge_corner_uvs: vertex {} not in source face {}",
-                    c.src_vert, c.src_face
-                ));
-            }
-            by_out.entry(c.out_vert).or_default().push(idx);
+        struct Subset {
+            original: Option<[f32; 2]>,
+            members: Vec<usize>,
         }
-
-        for indices in by_out.values() {
-            let src_v0 = corners[indices[0]].src_vert;
-            if indices.iter().any(|&i| corners[i].src_vert != src_v0) {
+        let mut by_vertex: HashMap<usize, (usize, Vec<Subset>)> = HashMap::new();
+        for (i, corner) in corners.iter().enumerate() {
+            let &BevelUvCorner { out_vert, src_vert, src_face, uv } = corner;
+            if !uv.iter().all(|c| c.is_finite()) {
+                return Err(format!("merge_corner_uvs: corner {i} has a non-finite UV"));
+            }
+            let Some(face) = self.faces.get(src_face) else {
+                return Err(format!("merge_corner_uvs: source face {src_face} does not exist"));
+            };
+            if !face.verts.contains(&src_vert) {
                 return Err(format!(
-                    "merge_corner_uvs: conflicting src_vert origins at out_vert {}",
-                    corners[indices[0]].out_vert
+                    "merge_corner_uvs: source face {src_face} does not contain vertex {src_vert}"
                 ));
             }
-            if indices.len() <= 1 || !self.has_uvs {
+            let (vertex, subsets) = by_vertex.entry(out_vert).or_insert((src_vert, Vec::new()));
+            if *vertex != src_vert {
+                return Err(format!(
+                    "merge_corner_uvs: output vertex {out_vert} comes from both vertex {vertex} and {src_vert}"
+                ));
+            }
+            let original = self.face_corner_uv(src_face, src_vert);
+            let same_island = |s: &&mut Subset| match (s.original, original) {
+                (Some(a), Some(b)) => Self::uvs_match(a, b),
+                _ => true,
+            };
+            match subsets.iter_mut().find(same_island) {
+                Some(subset) => subset.members.push(i),
+                None => subsets.push(Subset { original, members: vec![i] }),
+            }
+        }
+        for subset in by_vertex.into_values().flat_map(|(_, subsets)| subsets) {
+            if subset.members.len() < 2 {
                 continue;
             }
-            // Partition indices into clusters whose source corner UVs match the cluster representative.
-            let mut clusters: Vec<([f32; 2], Vec<usize>)> = Vec::new();
-            for &ci in indices {
-                let Some(src_uv) = self.face_corner_uv(corners[ci].src_face, corners[ci].src_vert)
-                else {
-                    return Err("merge_corner_uvs: missing source UV".into());
-                };
-                if let Some((_, members)) = clusters
-                    .iter_mut()
-                    .find(|(rep, _)| Self::uvs_match(*rep, src_uv))
-                {
-                    members.push(ci);
-                } else {
-                    clusters.push((src_uv, vec![ci]));
-                }
-            }
-            for (_, members) in clusters {
-                if members.len() < 2 {
-                    continue;
-                }
-                let mut sum_u = 0.0_f64;
-                let mut sum_v = 0.0_f64;
-                for &ci in &members {
-                    sum_u += f64::from(corners[ci].uv[0]);
-                    sum_v += f64::from(corners[ci].uv[1]);
-                }
-                let inv = 1.0 / (members.len() as f64);
-                let avg = [(sum_u * inv) as f32, (sum_v * inv) as f32];
-                for &ci in &members {
-                    corners[ci].uv = avg;
-                }
+            let mean = [0, 1].map(|axis| {
+                let sum: f64 = subset.members.iter().map(|&i| f64::from(corners[i].uv[axis])).sum();
+                (sum / subset.members.len() as f64) as f32
+            });
+            for i in subset.members {
+                corners[i].uv = mean;
             }
         }
         Ok(())
     }
 
-    /// Compute pre-merge donor face, UV, and color samples for a full-fan multi-edge junction
-    /// patch at vertex `v` given ordered incident neighbor `spokes`, `segments`, and the emitted
-    /// `grid` polygon coordinates.
+    /// Sample UVs and colours for the corner patch at vertex `v`, where every edge is bevelled.
+    ///
+    /// `spokes` are the neighbours of `v` in cyclic order: the face between two consecutive spokes
+    /// runs from the second, through `v`, to the first. `grid` holds the patch polygons in the
+    /// order the bevel emits them: sector by sector, then the central polygon of an odd `segments`.
+    /// Which face each sector lies beside, and which way round the sectors run, is read off the
+    /// position of each sector's first polygon.
+    ///
+    /// Blocks sample the face of their sector. A quad that joins two sectors samples the
+    /// lower-numbered of their faces, at the edge between them if that edge is a UV seam. The
+    /// central polygon takes the lowest-numbered face, or at a seam one representative face. The
+    /// single polygon of a one-segment bevel samples each corner from the nearest face plane if
+    /// UVs are continuous around `v`.
+    ///
+    /// # Errors
+    /// Fails if `spokes` do not name every edge at `v` once in the direction above, or if `grid`
+    /// does not have the polygons of a patch with that many sectors and segments.
     pub fn junction_samples(
         &self,
         v: usize,
@@ -711,262 +649,146 @@ impl VertexCapCharts {
         segments: usize,
         grid: &[Vec<Vec3>],
     ) -> Result<Vec<JunctionSample>, String> {
-        if v >= self.verts.len() {
-            return Err(format!("junction_samples: vertex {v} out of range"));
-        }
-        if spokes.len() < 3 {
-            return Err("junction_samples: need at least 3 spokes".into());
-        }
-        if segments == 0 {
-            return Err("junction_samples: segments must be >= 1".into());
-        }
-        let mut uniq = HashSet::with_capacity(spokes.len());
-        for &w in spokes {
-            if w == v || !uniq.insert(w) {
-                return Err("junction_samples: duplicate or self spoke".into());
-            }
-        }
-
-        // Verify spokes form a valid full fan around `v` in consistent cyclic orientation.
+        let faces = self.faces_between_spokes(v, spokes)?;
         let m = spokes.len();
-        let mut fan_faces = Vec::with_capacity(m);
-        for k in 0..m {
-            let w_a = spokes[k];
-            let w_b = spokes[(k + 1) % m];
-            let Some(fa) = self.edge_faces.get(&edge_key(v, w_a)) else {
-                return Err(format!("junction_samples: missing spoke edge ({v}, {w_a})"));
-            };
-            let Some(fb) = self.edge_faces.get(&edge_key(v, w_b)) else {
-                return Err(format!("junction_samples: missing spoke edge ({v}, {w_b})"));
-            };
-            let shared = fa.iter().copied().find(|f| fb.contains(f)).ok_or_else(|| {
-                format!("junction_samples: spokes {w_a} and {w_b} do not share a face at {v}")
-            })?;
-            // Enforce consistent winding: in the shared face, the sequence around `v` must be
-            // `(prev == w_b, next == w_a)` (outward CCW) rather than reversed.
-            let fv = &self.faces[shared].verts;
-            let pos = fv
-                .iter()
-                .position(|&x| x == v)
-                .ok_or("junction_samples: vertex missing from shared face")?;
-            let prev = fv[(pos + fv.len() - 1) % fv.len()];
-            let next = fv[(pos + 1) % fv.len()];
-            if !(prev == w_b && next == w_a) {
-                return Err("junction_samples: reversed or inconsistent spoke winding".into());
-            }
-            fan_faces.push(shared);
-        }
+        check_patch_sizes(grid, m, segments)?;
 
-        // Verify full fan (no extra incident faces at `v`).
-        let total_inc = self
-            .faces
-            .iter()
-            .filter(|f| f.verts.contains(&v))
-            .count();
-        if total_inc != m {
-            return Err(format!(
-                "junction_samples: partial fan ({m} spokes for {total_inc} incident faces)"
-            ));
-        }
-
-        let is_continuous = self.vertex_is_uv_continuous(v, &fan_faces);
-
-        if segments == 1 {
-            if grid.len() != 1 || grid[0].len() != m {
-                return Err(format!(
-                    "junction_samples: expected 1 {m}-gon for segments=1, got {}",
-                    grid.len()
-                ));
-            }
-            let poly = &grid[0];
-            if is_continuous {
-                // Continuous UVs: each loop samples its closest incident sector face;
-                // the first incident face supplies the material.
-                let first_face = *fan_faces.iter().min().unwrap_or(&fan_faces[0]);
-                let mut uvs = if self.has_uvs {
-                    Vec::with_capacity(m)
-                } else {
-                    Vec::new()
-                };
-                let mut colors = if self.has_colors {
-                    Vec::with_capacity(m)
-                } else {
-                    Vec::new()
-                };
-                for &pt in poly {
-                    let best_f = fan_faces
-                        .iter()
-                        .copied()
-                        .min_by(|&a, &b| {
-                            let da = (pt - self.charts[a].origin)
-                                .dot(self.charts[a].normal)
-                                .abs();
-                            let db = (pt - self.charts[b].origin)
-                                .dot(self.charts[b].normal)
-                                .abs();
-                            da.total_cmp(&db)
-                        })
-                        .unwrap_or(first_face);
-                    if self.has_uvs {
-                        uvs.push(self.sample_uv(best_f, pt));
-                    }
-                    if self.has_colors {
-                        colors.push(self.sample_color(best_f, pt));
-                    }
-                }
-                return Ok(vec![JunctionSample {
-                    face: first_face,
-                    uvs,
-                    colors,
-                }]);
-            }
-            let rep = self.pick_representative_face(&fan_faces);
-            let uvs = if self.has_uvs {
-                poly.iter().map(|&pt| self.sample_uv(rep, pt)).collect()
-            } else {
-                Vec::new()
-            };
-            let colors = if self.has_colors {
-                poly.iter().map(|&pt| self.sample_color(rep, pt)).collect()
-            } else {
-                Vec::new()
-            };
-            return Ok(vec![JunctionSample {
-                face: rep,
-                uvs,
-                colors,
-            }]);
-        }
-
-        let h = segments / 2;
-        let odd = segments % 2 == 1;
-        let expected_polys = if odd {
-            m * h * (h + 1) + 1
+        let continuous = self.vertex_is_uv_continuous(v, &faces);
+        let central_face = if continuous {
+            faces.iter().copied().min().unwrap_or(faces[0])
         } else {
-            m * h * h
+            self.pick_representative_face(&faces)
         };
-        if grid.len() != expected_polys {
-            return Err(format!(
-                "junction_samples: expected {expected_polys} polygons for m={m}, segments={segments}, got {}",
-                grid.len()
-            ));
+        let sample = |face: usize, places: Vec<(usize, Vec3)>| {
+            let (uvs, colors) = self.sample_corners(places.into_iter());
+            JunctionSample { face, uvs, colors }
+        };
+        let plain = |face: usize, polygon: &[Vec3]| {
+            sample(face, polygon.iter().map(|&p| (face, p)).collect())
+        };
+        if segments == 1 {
+            if !continuous {
+                return Ok(vec![plain(central_face, &grid[0])]);
+            }
+            let nearest_plane = |p: Vec3| {
+                let height = |f: usize| {
+                    let chart = &self.charts[f];
+                    (p - chart.origin).dot(chart.normal).abs()
+                };
+                let closer = |a: usize, b: usize| if height(b) < height(a) { b } else { a };
+                faces.iter().copied().reduce(closer).unwrap_or(central_face)
+            };
+            let places = grid[0].iter().map(|&p| (nearest_plane(p), p)).collect();
+            return Ok(vec![sample(central_face, places)]);
         }
 
-        // Order sectors to match emitted junction patch order (fan_faces in sector order).
-        let mut out = Vec::with_capacity(expected_polys);
-        let mut cursor = 0usize;
-        for s in 0..m {
-            let f_sec = fan_faces[s];
-            let f_prev = fan_faces[(s + m - 1) % m];
-            let w_prev = spokes[s];
-            // Corner h x h quads belong to `f_sec`.
-            for _ in 0..(h * h) {
-                let poly = &grid[cursor];
-                cursor += 1;
-                if poly.len() != 4 {
-                    return Err("junction_samples: expected quad in sector grid".into());
-                }
-                let uvs = if self.has_uvs {
-                    poly.iter()
-                        .map(|&pt| {
-                            let sample_pt = if !self.edge_is_uv_continuous(v, w_prev) {
-                                // Keep boundary loops consistent without pulling interior corners off-plane.
-                                pt
-                            } else {
-                                pt
-                            };
-                            self.sample_uv(f_sec, sample_pt)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
+        let half = segments / 2;
+        let joins = if segments % 2 == 0 { 0 } else { half };
+        let per_sector = half * (half + joins.min(1));
+        let first_polygons: Vec<&[Vec3]> =
+            (0..m).map(|k| grid[k * per_sector].as_slice()).collect();
+        // `beside[k]` is the position in `faces` of the face that sector k lies beside.
+        let beside = self.match_sectors(v, &faces, spokes, &first_polygons);
+        let mut out = Vec::with_capacity(grid.len());
+        for k in 0..m {
+            let (here, before) = (beside[k], beside[(k + m - 1) % m]);
+            // Faces i and i + 1 meet at spoke i + 1.
+            let spoke = spokes[if (before + 1) % m == here { here } else { before }];
+            let seam = !self.edge_is_uv_continuous(v, spoke);
+            let sector = &grid[k * per_sector..(k + 1) * per_sector];
+            let (block, joining) = sector.split_at(half * half);
+            out.extend(block.iter().map(|q| plain(faces[here], q)));
+            let face = faces[here].min(faces[before]);
+            out.extend(joining.iter().map(|q| {
+                let place = |&p: &Vec3| {
+                    let edge = (self.verts[v], self.verts[spoke]);
+                    (face, if seam { nearest_on_segment(p, edge.0, edge.1) } else { p })
                 };
-                let colors = if self.has_colors {
-                    poly.iter().map(|&pt| self.sample_color(f_sec, pt)).collect()
-                } else {
-                    Vec::new()
-                };
-                out.push(JunctionSample {
-                    face: f_sec,
-                    uvs,
-                    colors,
-                });
-            }
-            // Bridging strip of `h` quads between `f_prev` and `f_sec` along spoke `w_prev`.
-            if odd {
-                let bridge_face = f_sec.min(f_prev);
-                let seam = !self.edge_is_uv_continuous(v, w_prev);
-                for _ in 0..h {
-                    let poly = &grid[cursor];
-                    cursor += 1;
-                    if poly.len() != 4 {
-                        return Err("junction_samples: expected quad in bridge strip".into());
-                    }
-                    let uvs = if self.has_uvs {
-                        poly.iter()
-                            .map(|&pt| {
-                                let p_use = if seam {
-                                    self.snap_to_edge_line(v, w_prev, pt)
-                                } else {
-                                    pt
-                                };
-                                self.sample_uv(bridge_face, p_use)
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let colors = if self.has_colors {
-                        poly.iter()
-                            .map(|&pt| self.sample_color(bridge_face, pt))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    out.push(JunctionSample {
-                        face: bridge_face,
-                        uvs,
-                        colors,
-                    });
-                }
-            }
+                sample(face, q.iter().map(place).collect())
+            }));
         }
-        if odd {
-            let center_poly = &grid[cursor];
-            if center_poly.len() != m {
-                return Err(format!(
-                    "junction_samples: expected central {m}-gon, got {}",
-                    center_poly.len()
-                ));
-            }
-            let rep = if is_continuous {
-                *fan_faces.iter().min().unwrap_or(&fan_faces[0])
-            } else {
-                self.pick_representative_face(&fan_faces)
-            };
-            let uvs = if self.has_uvs {
-                center_poly
-                    .iter()
-                    .map(|&pt| self.sample_uv(rep, pt))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let colors = if self.has_colors {
-                center_poly
-                    .iter()
-                    .map(|&pt| self.sample_color(rep, pt))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            out.push(JunctionSample {
-                face: rep,
-                uvs,
-                colors,
-            });
-        }
+        out.extend(grid[m * per_sector..].iter().map(|p| plain(central_face, p)));
         Ok(out)
+    }
+
+    /// The faces around `v`, where entry `i` lies between spokes `i` and `i + 1`.
+    fn faces_between_spokes(&self, v: usize, spokes: &[usize]) -> Result<Vec<usize>, String> {
+        let m = spokes.len();
+        if v >= self.verts.len() {
+            return Err(format!("junction_samples: vertex {v} does not exist"));
+        }
+        if m < 3 {
+            return Err("junction_samples: at least three spokes are needed".into());
+        }
+        let mut seen = HashSet::with_capacity(m);
+        if let Some(s) = spokes.iter().find(|&&s| s == v || !seen.insert(s)) {
+            return Err(format!("junction_samples: spoke {s} is repeated or is the vertex itself"));
+        }
+        let mut faces = Vec::with_capacity(m);
+        for (i, &spoke) in spokes.iter().enumerate() {
+            let next = spokes[(i + 1) % m];
+            let Some(around) = self.edge_faces.get(&edge_key(v, spoke)) else {
+                return Err(format!("junction_samples: ({v}, {spoke}) is not an edge"));
+            };
+            let runs_through = |fi: &usize| {
+                let ring = &self.faces[*fi].verts;
+                let n = ring.len();
+                (0..n).any(|c| {
+                    ring[c] == v && ring[(c + n - 1) % n] == next && ring[(c + 1) % n] == spoke
+                })
+            };
+            let Some(&face) = around.iter().find(|&fi| runs_through(fi)) else {
+                return Err(format!(
+                    "junction_samples: no face runs from {next} through {v} to {spoke}; list the spokes in the other direction"
+                ));
+            };
+            faces.push(face);
+        }
+        if self.faces.iter().filter(|f| f.verts.contains(&v)).count() != m {
+            return Err(format!("junction_samples: the spokes do not cover every face at {v}"));
+        }
+        Ok(faces)
+    }
+
+    /// Pair the sectors of a patch with the faces around `v`, both cyclic. Of all rotations in
+    /// both directions, take the one where each sector's first polygon lies best in the angle its
+    /// face spans at `v`; on a tie, the first one tried.
+    fn match_sectors(
+        &self,
+        v: usize,
+        faces: &[usize],
+        spokes: &[usize],
+        first_polygons: &[&[Vec3]],
+    ) -> Vec<usize> {
+        let m = faces.len();
+        let origin = self.verts[v];
+        let fit: Vec<Vec<f64>> = (0..m)
+            .map(|i| {
+                let inward = self.inward_from_edge(faces[i], v, spokes[i])
+                    + self.inward_from_edge(faces[i], v, spokes[(i + 1) % m]);
+                let axis = inward.normalized();
+                let best = |polygon: &&[Vec3]| {
+                    let cosines = polygon.iter().map(|&p| (p - origin).normalized().dot(axis));
+                    cosines.fold(-1.0, f64::max)
+                };
+                first_polygons.iter().map(best).collect()
+            })
+            .collect();
+        let mut best = (f64::NEG_INFINITY, Vec::new());
+        for step in [1, m - 1] {
+            for start in 0..m {
+                let pairing: Vec<usize> = (0..m).map(|k| (start + k * step) % m).collect();
+                let score: f64 = pairing.iter().enumerate().map(|(k, &i)| fit[i][k]).sum();
+                if score > best.0 + 1e-9 {
+                    best = (score, pairing);
+                }
+            }
+        }
+        if best.1.is_empty() {
+            (0..m).collect()
+        } else {
+            best.1
+        }
     }
 }
 
@@ -1125,62 +947,124 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     Some(x)
 }
 
-/// Convert superellipse `shape` in `(0.0, 1.0)` to exponent `r = -2 * ln(2) / ln(shape)`.
-/// `shape = 0.5 -> r = 2.0` (circle), `shape = 0.25 -> r = 1.0` (line), `shape = 0.125 -> r = 2/3`.
-#[inline]
+/// The point of segment `a`-`b` nearest to `p`.
+fn nearest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let along = b - a;
+    let len2 = along.len_sq();
+    let t = if len2 > 0.0 { ((p - a).dot(along) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    a + along * t
+}
+
+/// Check that `grid` has the polygons of a corner patch with `m` sectors: for an even number of
+/// segments `m h^2` quads, with `h` half that number, and for an odd one `m h (h + 1)` quads and
+/// one `m`-sided polygon.
+fn check_patch_sizes(grid: &[Vec<Vec3>], m: usize, segments: usize) -> Result<(), String> {
+    if segments == 0 {
+        return Err("junction_samples: at least one segment is needed".into());
+    }
+    let half = segments / 2;
+    let odd = segments % 2;
+    let quads = half
+        .checked_mul(half + odd)
+        .and_then(|per_sector| per_sector.checked_mul(m))
+        .filter(|&quads| grid.len().checked_sub(odd) == Some(quads));
+    let Some(quads) = quads else {
+        return Err(format!(
+            "junction_samples: {} polygons do not make a patch of {m} sectors and {segments} segments",
+            grid.len()
+        ));
+    };
+    for (i, polygon) in grid.iter().enumerate() {
+        let corners = if i < quads { 4 } else { m };
+        if polygon.len() != corners {
+            return Err(format!("junction_samples: polygon {i} must have {corners} corners"));
+        }
+        if polygon.iter().any(|p| !p.is_finite()) {
+            return Err(format!("junction_samples: polygon {i} has a non-finite corner"));
+        }
+    }
+    Ok(())
+}
+
+/// Exponent `r` of the superellipse `x^r + y^r = 1` that meets the diagonal where both coordinates
+/// are `sqrt(shape)`, for `shape` strictly between 0 and 1.
+///
+/// From `2 * shape^(r / 2) = 1`: `r = 2 ln(1/2) / ln(shape)`.
 fn superellipse_exponent(shape: f64) -> f64 {
     -2.0 * std::f64::consts::LN_2 / shape.ln()
 }
 
-/// Sample `n + 1` points `(u, v)` along the 2D unit superellipse quadrant `u^r + v^r = 1`
-/// from `(1, 0)` at `i = 0` to `(0, 1)` at `i = n`.
+/// Sample the bevel profile `x^r + y^r = 1` from `(1, 0)` to `(0, 1)` at `segments + 1` points.
 ///
-/// For `shape == 0.0` (inward square), walks `(1, 0) -> (0, 0) -> (0, 1)` with midpoint `(0, 0)`.
-/// For `shape == 1.0` (outward square), walks `(1, 0) -> (1, 1) -> (0, 1)` with midpoint `(1, 1)`.
-fn sample_superellipse_2d(segments: usize, shape: f64) -> Vec<[f64; 2]> {
-    let mut pts = Vec::with_capacity(segments + 1);
-    if segments == 1 {
-        pts.push([1.0, 0.0]);
-        pts.push([0.0, 1.0]);
-        return pts;
-    }
+/// `shape` in `[0, 1]` sets where the curve meets the diagonal: both coordinates are
+/// `sqrt(shape)`. So 0.5 is a circular arc and 0.25 a straight line. The limits are the paths
+/// through the corners `(0, 0)` for 0 and `(1, 1)` for 1.
+///
+/// Points are spaced evenly by arc length, which for the circle means equal angles. The second
+/// half mirrors the first, so a strip looks the same from either side.
+pub(crate) fn sample_superellipse_2d(segments: usize, shape: f64) -> Vec<[f64; 2]> {
+    let segments = segments.max(1);
+    // Fractions of the half profile, from (1, 0) to the diagonal.
+    let fractions = (1..=segments / 2).map(|i| 2.0 * i as f64 / segments as f64);
+    let mut points = vec![[1.0, 0.0]];
     if shape <= 0.0 {
-        for i in 0..=segments {
-            let t = (i as f64) / (segments as f64);
-            if t <= 0.5 {
-                pts.push([1.0 - 2.0 * t, 0.0]);
-            } else {
-                pts.push([0.0, 2.0 * t - 1.0]);
-            }
-        }
-        return pts;
+        points.extend(fractions.map(|t| [1.0 - t, 0.0]));
+    } else if shape >= 1.0 {
+        points.extend(fractions.map(|t| [1.0, t]));
+    } else if (shape - 0.5).abs() <= 1e-12 {
+        points.extend(fractions.map(|t| {
+            let (sin, cos) = (t * PI / 4.0).sin_cos();
+            [cos, sin]
+        }));
+    } else {
+        points.extend(even_half_profile(fractions, shape));
     }
-    if shape >= 1.0 {
-        for i in 0..=segments {
-            let t = (i as f64) / (segments as f64);
-            if t <= 0.5 {
-                pts.push([1.0, 2.0 * t]);
-            } else {
-                pts.push([2.0 - 2.0 * t, 1.0]);
-            }
-        }
-        return pts;
+    if segments % 2 == 0 {
+        // The middle sample lies on the diagonal exactly.
+        let diagonal = shape.clamp(0.0, 1.0).sqrt();
+        points[segments / 2] = [diagonal, diagonal];
     }
+    for i in (0..segments.div_ceil(2)).rev() {
+        let [x, y] = points[i];
+        points.push([y, x]);
+    }
+    points
+}
+
+/// Points at the given arc-length `fractions` of the superellipse between `(1, 0)` and the diagonal.
+fn even_half_profile(
+    fractions: impl Iterator<Item = f64>,
+    shape: f64,
+) -> impl Iterator<Item = [f64; 2]> {
+    const STEPS: usize = 256;
     let r = superellipse_exponent(shape);
-    for i in 0..=segments {
-        if i == 0 {
-            pts.push([1.0, 0.0]);
-        } else if i == segments {
-            pts.push([0.0, 1.0]);
+    let diagonal = shape.sqrt();
+    // Follow the coordinate that the curve is a gentle function of on this half: y if the curve
+    // starts upright (r >= 1), x if it starts along the axis (r < 1). The other coordinate comes
+    // from the equation, so every point lies on the curve whatever the spacing.
+    let point = move |t: f64| {
+        if r >= 1.0 {
+            let y = t * diagonal;
+            [(1.0 - y.powf(r)).powf(1.0 / r), y]
         } else {
-            let ang = 0.5 * PI * (i as f64) / (segments as f64);
-            let c = ang.cos().max(0.0);
-            let s = ang.sin().max(0.0);
-            let scale = (c.powf(r) + s.powf(r)).powf(-1.0 / r);
-            pts.push([c * scale, s * scale]);
+            let x = 1.0 - t * (1.0 - diagonal);
+            [x, (-(r * x.ln()).exp_m1()).powf(1.0 / r)]
         }
+    };
+    let mut lengths = vec![0.0];
+    let mut last = point(0.0);
+    for i in 1..=STEPS {
+        let next = point(i as f64 / STEPS as f64);
+        let step = (next[0] - last[0]).hypot(next[1] - last[1]);
+        lengths.push(lengths[i - 1] + step);
+        last = next;
     }
-    pts
+    fractions.map(move |fraction| {
+        let target = fraction * lengths[STEPS];
+        let i = lengths.partition_point(|&l| l < target).clamp(1, STEPS);
+        let within = (target - lengths[i - 1]) / (lengths[i] - lengths[i - 1]);
+        point((i as f64 - 1.0 + within) / STEPS as f64)
+    })
 }
 
 /// Walk the closed face fan around vertex `vi` in `prev -> next` order:
@@ -1818,7 +1702,7 @@ pub fn bevel_edge_pairs_profiled(
         out.faces[cfi].mat_id = mat_id;
     }
 
-    // 4. Emit multi-edge junction patches using a clean ADJ quad grid with sector materials.
+    // 4. Emit multi-edge junction patches as quad grids with sector materials.
     let charts = VertexCapCharts::new(mesh).ok();
     for junc in junctions {
         let m = junc.sectors.len();
@@ -1873,33 +1757,20 @@ pub fn bevel_edge_pairs_profiled(
             })
             .unwrap_or_else(|| *sector_faces.iter().min().unwrap_or(&sector_faces[0]));
 
-        emit_adj_grid_patch(
-            &mut out,
-            &rails,
-            &sector_faces,
+        CornerPatch {
+            kind: PatchKind::EdgeJunction,
+            rails: &rails,
+            sector_faces: &sector_faces,
             center_donor,
-            true,
-            n_ref,
+            outward: n_ref,
             shape,
-            op_id,
-            mesh,
-            None,
-        )?;
+        }
+        .emit(&mut out, mesh, None, op_id)?;
     }
 
     let weld_eps = (mesh.aabb().size().len() * 1e-9).clamp(1e-12, 1e-8);
     out.weld_and_clean(weld_eps);
-    out.ensure_outward_winding();
-    tag_planar_bevel_surfaces(&mut out);
-
-    if !MeshInvariants::compute(&out).is_valid_solid() {
-        return Err("bevel_edge_pairs_profiled: resulting mesh failed solid invariants".into());
-    }
-    if check_self_intersections(&out, SELF_INTERSECTION_BUDGET) == OverlapCheck::Overlap
-        && check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) != OverlapCheck::Overlap
-    {
-        return Err("bevel_edge_pairs_profiled: self-intersection detected".into());
-    }
+    finish_bevel(&mut out, mesh, "bevel_edge_pairs_profiled")?;
 
     Ok((
         out,
@@ -2274,386 +2145,345 @@ pub fn bevel_vertices_profile(
             continue;
         }
 
-        let donors = emit_adj_grid_patch(
-            &mut out,
+        let donors = CornerPatch {
+            kind: PatchKind::VertexCut,
             rails,
-            &sector_faces,
-            vf.rep_face,
-            false,
-            vf.n_avg,
+            sector_faces: &sector_faces,
+            center_donor: vf.rep_face,
+            outward: vf.n_avg,
             shape,
-            op_id,
-            mesh,
-            Some(&charts),
-        )?;
+        }
+        .emit(&mut out, mesh, Some(&charts), op_id)?;
         patches.push(VertexBevelPatch { first_face, donors });
     }
 
+    finish_bevel(&mut out, mesh, "bevel_vertices_profile")?;
+    let amounts = BevelAmounts { requested: amount, contact, applied };
+    Ok(VertexBevelResult { mesh: out, amounts, patches })
+}
+
+/// Orient a finished bevel of `source`, tag its planar faces and check that it is a valid solid.
+/// Self-intersection only counts if `source` was free of it. `caller` starts the error messages.
+fn finish_bevel(out: &mut PolyMesh, source: &PolyMesh, caller: &str) -> Result<(), String> {
     out.ensure_outward_winding();
-    tag_planar_bevel_surfaces(&mut out);
-
-    if !MeshInvariants::compute(&out).is_valid_solid() {
-        return Err("bevel_vertices_profile: resulting mesh failed solid invariants".into());
-    }
-    if check_self_intersections(&out, SELF_INTERSECTION_BUDGET) == OverlapCheck::Overlap
-        && check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) != OverlapCheck::Overlap
-    {
-        return Err("bevel_vertices_profile: self-intersection detected".into());
-    }
-
-    Ok(VertexBevelResult {
-        mesh: out,
-        amounts: BevelAmounts {
-            requested: amount,
-            contact,
-            applied,
-        },
-        patches,
-    })
-}
-
-/// Emit an `m`-sector ADJ quad grid (+ central `m`-gon when `segments` is odd) bounded by
-/// `rails[0..m]` (each of length `segments + 1` where `rails[k][segments] == rails[(k+1)%m][0]`).
-///
-/// - When `edge_junction` is `true` (multi-edge corner), bridging quads on odd `segments` take
-///   donor `sector_faces[k].min(sector_faces[(k+m-1)%m])` (matching adjacent strip middle-segment
-///   inheritance).
-/// - When `edge_junction` is `false` (vertex bevel), every quad in sector `k` belongs to
-///   `sector_faces[k]`, and the central `m`-gon takes `center_donor`.
-///
-/// Returns the emitted per-polygon donor face indices.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared ADJ quad-grid builder for both edge junctions and profiled vertex bevel caps"
-)]
-fn emit_adj_grid_patch(
-    out: &mut PolyMesh,
-    rails: &[Vec<usize>],
-    sector_faces: &[usize],
-    center_donor: usize,
-    edge_junction: bool,
-    n_ref: Vec3,
-    shape: f64,
-    op_id: u32,
-    src_mesh: &PolyMesh,
-    charts: Option<&VertexCapCharts>,
-) -> Result<Vec<usize>, String> {
-    let m = rails.len();
-    let segments = rails[0].len().saturating_sub(1);
-    let h = segments / 2;
-    let odd = segments % 2 == 1;
-
-    // Build vertex grids `grid[k][i][j]` for `k in 0..m`, `i in 0..=h`, `j in 0..=h`.
-    // - `grid[k][0..=h][0]` = `rails[k][0..=h]`
-    // - `grid[k][0][0..=h]` = `rails[(k + m - 1) % m][segments ..= segments - h]`
-    // For even `segments`:
-    //   `grid[k][h][t] == grid[(k + 1) % m][t][h]` for `t in 0..=h`, with single center vertex at `(h, h)`.
-    // For odd `segments`:
-    //   all interior vertices `(i >= 1, j >= 1)` are distinct per sector, with bridging strips between
-    //   `grid[k][h][0..=h]` and `grid[(k+1)%m][0..=h][h]`, and a central `m`-gon `[grid[0][h][h], ...]`.
-    let mut grid: Vec<Vec<Vec<usize>>> = vec![vec![vec![usize::MAX; h + 1]; h + 1]; m];
-    for k in 0..m {
-        let kp = (k + m - 1) % m;
-        for i in 0..=h {
-            grid[k][i][0] = rails[k][i];
-        }
-        for j in 0..=h {
-            grid[k][0][j] = rails[kp][segments - j];
-        }
-    }
-
-    // Track interior vertices (and their grid neighbor lists) for smooth harmonic relaxation.
-    let mut interior_ids: Vec<usize> = Vec::new();
-    let mut boundary_center = Vec3::ZERO;
-    let mut b_cnt = 0usize;
-    for r in rails {
-        for &vid in &r[..segments] {
-            boundary_center += out.verts[vid];
-            b_cnt += 1;
-        }
-    }
-    boundary_center = boundary_center * (1.0 / (b_cnt.max(1) as f64));
-
-    if !odd {
-        // Shared center vertex.
-        let center_id = out.add_vert(boundary_center);
-        interior_ids.push(center_id);
-        for g in &mut grid {
-            g[h][h] = center_id;
-        }
-        // Shared radial seam vertices `(h, t) == (t, h)` for `1 <= t < h`.
-        for k in 0..m {
-            let kn = (k + 1) % m;
-            for t in 1..h {
-                let p_est = out.verts[grid[k][h][0]].lerp(boundary_center, (t as f64) / (h as f64));
-                let id = out.add_vert(p_est);
-                interior_ids.push(id);
-                grid[k][h][t] = id;
-                grid[kn][t][h] = id;
-            }
-        }
-        // Strictly interior sector vertices `(i, j)` for `1 <= i < h, 1 <= j < h`.
-        for g in &mut grid {
-            for i in 1..h {
-                for j in 1..h {
-                    let u = (i as f64) / (h as f64);
-                    let v = (j as f64) / (h as f64);
-                    let p_est = bilinear_coons(
-                        out.verts[g[0][0]],
-                        out.verts[g[h][0]],
-                        out.verts[g[0][h]],
-                        boundary_center,
-                        out.verts[g[i][0]],
-                        out.verts[g[0][j]],
-                        out.verts[g[h][j]],
-                        out.verts[g[i][h]],
-                        u,
-                        v,
-                    );
-                    let id = out.add_vert(p_est);
-                    interior_ids.push(id);
-                    g[i][j] = id;
-                }
-            }
-        }
+    tag_planar_bevel_surfaces(out);
+    let overlaps = |mesh: &PolyMesh| {
+        check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) == OverlapCheck::Overlap
+    };
+    if !MeshInvariants::compute(out).is_valid_solid() {
+        Err(format!("{caller}: resulting mesh failed solid invariants"))
+    } else if overlaps(out) && !overlaps(source) {
+        Err(format!("{caller}: self-intersection detected"))
     } else {
-        // Odd segments: all `(i, j)` with `1 <= i <= h, 1 <= j <= h` are distinct per sector.
-        for g in &mut grid {
-            for i in 1..=h {
-                for j in 1..=h {
-                    let u = (i as f64) / ((h + 1) as f64);
-                    let v = (j as f64) / ((h + 1) as f64);
-                    let p00 = out.verts[g[0][0]];
-                    let p_i0 = out.verts[g[i][0]];
-                    let p_0j = out.verts[g[0][j]];
-                    let p_est = (p_i0 + p_0j - p00).lerp(boundary_center, 0.5 * (u + v));
-                    let id = out.add_vert(p_est);
-                    interior_ids.push(id);
-                    g[i][j] = id;
-                }
-            }
-        }
+        Ok(())
     }
-
-    // Build exact neighbor adjacency among grid vertices and run discrete harmonic relaxation
-    // (fixed boundary rails) so every interior vertex sits smoothly inside the superellipse cap.
-    let mut nbrs: HashMap<usize, SmallVec<[usize; 6]>> = HashMap::with_capacity(interior_ids.len());
-    let mut add_grid_edge = |a: usize, b: usize| {
-        if a == b {
-            return;
-        }
-        let ea = nbrs.entry(a).or_default();
-        if !ea.contains(&b) {
-            ea.push(b);
-        }
-        let eb = nbrs.entry(b).or_default();
-        if !eb.contains(&a) {
-            eb.push(a);
-        }
-    };
-
-    for k in 0..m {
-        for i in 0..h {
-            for j in 0..h {
-                let a = grid[k][i][j];
-                let b = grid[k][i + 1][j];
-                let c = grid[k][i + 1][j + 1];
-                let d = grid[k][i][j + 1];
-                add_grid_edge(a, b);
-                add_grid_edge(b, c);
-                add_grid_edge(c, d);
-                add_grid_edge(d, a);
-            }
-        }
-        if odd {
-            let kn = (k + 1) % m;
-            for j in 0..h {
-                let a = grid[k][h][j];
-                let b = grid[kn][j][h];
-                let c = grid[kn][j + 1][h];
-                let d = grid[k][h][j + 1];
-                add_grid_edge(a, b);
-                add_grid_edge(b, c);
-                add_grid_edge(c, d);
-                add_grid_edge(d, a);
-            }
-            add_grid_edge(grid[k][h][h], grid[kn][h][h]);
-        }
-    }
-
-    // Exact Gauss-Seidel harmonic relaxation (converges to < 1e-12 in 48 passes on small grids).
-    for _ in 0..64 {
-        for &vid in &interior_ids {
-            if let Some(ns) = nbrs.get(&vid) {
-                if !ns.is_empty() {
-                    let mut sum = Vec3::ZERO;
-                    for &nid in ns {
-                        sum += out.verts[nid];
-                    }
-                    out.verts[vid] = sum * (1.0 / (ns.len() as f64));
-                }
-            }
-        }
-    }
-
-    // For a 3-way corner (`m == 3`) with `shape in (0, 1)`, project interior vertices onto the
-    // exact 3D superellipsoid `x^r + y^r + z^r = 1` when the 3 boundary rails form an invertible
-    // positive-octant frame (gives `< 1e-12` superellipsoid residual on unit corners!).
-    if m == 3 && shape > 0.0 && shape < 1.0 && edge_junction {
-        project_3way_superellipsoid(&mut out.verts, rails, &interior_ids, shape);
-    }
-
-    let mut donors = Vec::new();
-    let emit_face = |out: &mut PolyMesh,
-                     mut poly: SmallVec<[usize; 4]>,
-                     donor: usize,
-                     donors: &mut Vec<usize>| {
-        orient_poly_outward(&mut poly, &out.verts, n_ref);
-        let cfi = out.add_face(poly.clone(), op_id, Some("bevel_corner"));
-        out.faces[cfi].mat_id = src_mesh.faces[donor].mat_id;
-        if let Some(ch) = charts {
-            if ch.has_uvs {
-                out.faces[cfi].uvs = poly
-                    .iter()
-                    .map(|&vi| ch.sample_uv(donor, out.verts[vi]))
-                    .collect();
-            }
-            if ch.has_colors {
-                out.faces[cfi].colors = poly
-                    .iter()
-                    .map(|&vi| ch.sample_color(donor, out.verts[vi]))
-                    .collect();
-            }
-        }
-        donors.push(donor);
-    };
-
-    for k in 0..m {
-        let f_sec = sector_faces[k];
-        for i in 0..h {
-            for j in 0..h {
-                let poly = smallvec![
-                    grid[k][i][j],
-                    grid[k][i + 1][j],
-                    grid[k][i + 1][j + 1],
-                    grid[k][i][j + 1],
-                ];
-                emit_face(out, poly, f_sec, &mut donors);
-            }
-        }
-        if odd {
-            let kn = (k + 1) % m;
-            let bridge_donor = if edge_junction {
-                f_sec.min(sector_faces[(k + m - 1) % m])
-            } else {
-                f_sec
-            };
-            for j in 0..h {
-                let poly = smallvec![
-                    grid[k][h][j],
-                    grid[kn][j][h],
-                    grid[kn][j + 1][h],
-                    grid[k][h][j + 1],
-                ];
-                emit_face(out, poly, bridge_donor, &mut donors);
-            }
-        }
-    }
-
-    if odd {
-        let center_poly: SmallVec<[usize; 4]> = (0..m).map(|k| grid[k][h][h]).collect();
-        emit_face(out, center_poly, center_donor, &mut donors);
-    }
-
-    Ok(donors)
 }
 
-/// Project interior vertices of a 3-way corner patch onto the affine superellipsoid
-/// `x^r + y^r + z^r = 1` defined by the three corner endpoints `p0, p1, p2` and their
-/// tangent-inferred interior origin `origin`.
-fn project_3way_superellipsoid(
-    verts: &mut [Vec3],
-    rails: &[Vec<usize>],
-    interior_ids: &[usize],
+/// Where a corner patch sits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchKind {
+    /// Where the strips of beveled edges meet.
+    EdgeJunction,
+    /// Where a vertex was cut off.
+    VertexCut,
+}
+
+/// The rounded patch that fills the hole of a [`PatchKind`].
+///
+/// With `n` the segments of a rail and `h` half of that, rounded down, each sector is a block of
+/// `h * h` quads. For even `n` the sectors meet in one central vertex. For odd `n` each sector
+/// also has `h` quads joining it to the sector before it, and one polygon fills the middle.
+struct CornerPatch<'a> {
+    kind: PatchKind,
+    /// Chains of `n + 1` existing vertices that form a closed loop, each ending where the next
+    /// begins. Sector `k` surrounds the start of rail `k`.
+    rails: &'a [Vec<usize>],
+    /// The source face that each sector continues.
+    sector_faces: &'a [usize],
+    /// The source face for the central polygon.
+    center_donor: usize,
+    /// Rough outward direction.
+    outward: Vec3,
     shape: f64,
-) {
-    let segs = rails[0].len().saturating_sub(1);
-    if segs < 2 {
-        return;
-    }
-    let p0 = verts[rails[0][0]];
-    let p1 = verts[rails[1][0]];
-    let p2 = verts[rails[2][0]];
-    let r = superellipse_exponent(shape);
-    let mid_coord = 2.0_f64.powf(-1.0 / r);
-    if (2.0 * mid_coord - 1.0).abs() <= 1e-6 {
-        return;
-    }
-    // Infer the superellipsoid center `O` from the 3 rail midpoints:
-    // on the plane of `(O, p0, p1)`, the midpoint satisfies `M01 = O + mid_coord * ((p0 - O) + (p1 - O))`
-    // => `O = (M01 - mid_coord * (p0 + p1)) / (1 - 2 * mid_coord)`.
-    let mid_pt = |chain: &[usize]| -> Vec3 {
-        if segs % 2 == 0 {
-            verts[chain[segs / 2]]
-        } else {
-            (verts[chain[segs / 2]] + verts[chain[segs / 2 + 1]]) * 0.5
-        }
-    };
-    let denom = 1.0 - 2.0 * mid_coord;
-    let o01 = (mid_pt(&rails[0]) - (p0 + p1) * mid_coord) * (1.0 / denom);
-    let o12 = (mid_pt(&rails[1]) - (p1 + p2) * mid_coord) * (1.0 / denom);
-    let o20 = (mid_pt(&rails[2]) - (p2 + p0) * mid_coord) * (1.0 / denom);
-    let origin = (o01 + o12 + o20) * (1.0 / 3.0);
+}
 
-    let e0 = p0 - origin;
-    let e1 = p1 - origin;
-    let e2 = p2 - origin;
-    // Invert 3x3 matrix `[e0 e1 e2]`.
-    let m = [
-        [e0.x, e1.x, e2.x],
-        [e0.y, e1.y, e2.y],
-        [e0.z, e1.z, e2.z],
-    ];
-    for &vid in interior_ids {
-        let rel = verts[vid] - origin;
-        let Some([x, y, z]) = solve_3x3(m, [rel.x, rel.y, rel.z]) else {
-            return;
+impl CornerPatch<'_> {
+    /// Segments per rail, if the rails form a closed loop that a patch can fill.
+    fn segments(&self) -> Option<usize> {
+        let next_rails = self.rails.iter().cycle().skip(1);
+        let segments = self.rails.first()?.len().checked_sub(1)?;
+        let closed = self
+            .rails
+            .iter()
+            .zip(next_rails)
+            .all(|(rail, next)| rail.len() == segments + 1 && rail.last() == next.first());
+        let enough = self.rails.len() >= 3 && segments >= 2;
+        (closed && enough && self.sector_faces.len() == self.rails.len()).then_some(segments)
+    }
+
+    /// Add the patch to `out` and return the source face of every polygon in order.
+    ///
+    /// Polygons come out sector by sector, block first and joining quads second, with the central
+    /// polygon last. A polygon gets its material, and through `charts` its UVs and colours, from
+    /// its source face in `source`: the sector's own face for blocks; for joining quads the
+    /// lower-numbered of the two sectors' faces at an edge junction, and the sector's own face at
+    /// a vertex cut; `center_donor` for the central polygon.
+    fn emit(
+        &self,
+        out: &mut PolyMesh,
+        source: &PolyMesh,
+        charts: Option<&VertexCapCharts>,
+        op_id: u32,
+    ) -> Result<Vec<usize>, String> {
+        let segments = self
+            .segments()
+            .ok_or("bevel: the boundary of a corner patch is not a closed loop of strips")?;
+        let layout = PatchLayout::new(self);
+        let boundary: Vec<Vec3> = layout.boundary.iter().map(|&v| out.verts[v]).collect();
+        let frame = (self.kind == PatchKind::EdgeJunction && self.rails.len() == 3)
+            .then(|| TripleFrame::new(&boundary, segments, self.shape))
+            .flatten();
+        let interior = match frame {
+            Some(frame) => frame.interior(&layout, &boundary, segments),
+            None => layout.relax(&boundary),
         };
-        if x <= 1e-9 || y <= 1e-9 || z <= 1e-9 {
-            return;
+
+        // Mesh vertex of every node.
+        let first_new = out.verts.len();
+        let mut vertex_of = layout.boundary;
+        vertex_of.extend(first_new..first_new + interior.len());
+        out.verts.extend(interior);
+        // All polygons share one winding, so the loop of sector corners decides for all of them.
+        let corners: SmallVec<[usize; 4]> = self.rails.iter().map(|r| r[0]).collect();
+        let mut oriented = corners.clone();
+        orient_poly_outward(&mut oriented, &out.verts, self.outward);
+        let flip = oriented != corners;
+
+        let mut donors = Vec::with_capacity(layout.polygons.len());
+        for (nodes, donor) in layout.polygons {
+            let mut polygon: SmallVec<[usize; 4]> = nodes.iter().map(|&n| vertex_of[n]).collect();
+            if flip {
+                polygon.reverse();
+            }
+            let sampled = charts.map(|charts| {
+                charts.sample_corners(polygon.iter().map(|&v| (donor, out.verts[v])))
+            });
+            let fi = out.add_face(polygon, op_id, Some("bevel_corner"));
+            let face = &mut out.faces[fi];
+            face.mat_id = source.faces[donor].mat_id;
+            if let Some(samples) = sampled {
+                (face.uvs, face.colors) = samples;
+            }
+            donors.push(donor);
         }
-        let norm_r = (x.powf(r) + y.powf(r) + z.powf(r)).powf(1.0 / r);
-        if !norm_r.is_finite() || norm_r <= 1e-12 {
-            return;
-        }
-        let inv = 1.0 / norm_r;
-        verts[vid] = origin + e0 * (x * inv) + e1 * (y * inv) + e2 * (z * inv);
+        Ok(donors)
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "standard Coons bilinear patch blend taking four corners, four boundary samples, and (u, v)"
-)]
-fn bilinear_coons(
-    c00: Vec3,
-    c10: Vec3,
-    c01: Vec3,
-    c11: Vec3,
-    b_u0: Vec3,
-    b_0v: Vec3,
-    b_1v: Vec3,
-    b_u1: Vec3,
-    u: f64,
-    v: f64,
-) -> Vec3 {
-    let ru = b_0v * (1.0 - u) + b_1v * u;
-    let rv = b_u0 * (1.0 - v) + b_u1 * v;
-    let bil = c00 * ((1.0 - u) * (1.0 - v))
-        + c10 * (u * (1.0 - v))
-        + c01 * ((1.0 - u) * v)
-        + c11 * (u * v);
-    ru + rv - bil
+/// Topology of a corner patch. Nodes are numbered with the boundary first, in loop order starting
+/// at the first rail, and then the interior.
+struct PatchLayout {
+    /// Mesh vertex of every boundary node.
+    boundary: Vec<usize>,
+    interior_count: usize,
+    /// Every polygon as a list of nodes, all wound along the boundary loop, with its source face.
+    polygons: Vec<(SmallVec<[usize; 4]>, usize)>,
+    /// Edge neighbours of every interior node.
+    neighbours: Vec<SmallVec<[usize; 4]>>,
+    segments: usize,
+}
+
+impl PatchLayout {
+    fn new(patch: &CornerPatch<'_>) -> Self {
+        let &CornerPatch { kind, rails, sector_faces, center_donor, .. } = patch;
+        let m = rails.len();
+        let n = rails[0].len() - 1;
+        let h = n / 2;
+        let even = n % 2 == 0;
+        let rim = m * n;
+        let before = |k: usize| (k + m - 1) % m;
+
+        // Position (i, j) of sector k lies i steps along its own rail and j steps back along the
+        // rail before it; (0, 0) is the corner between them. For even n, the row j = h of a sector
+        // is the column i = h of the sector before it, and all sectors share (h, h).
+        let columns = if even { h - 1 } else { h };
+        let interior_count = m * h * columns + usize::from(even);
+        let node = |k: usize, i: usize, j: usize| {
+            if j == 0 {
+                k * n + i
+            } else if i == 0 {
+                (k * n + rim - j) % rim
+            } else if even && i == h && j == h {
+                rim + interior_count - 1
+            } else if even && j == h {
+                rim + (before(k) * h + h - 1) * columns + i - 1
+            } else {
+                rim + (k * h + i - 1) * columns + j - 1
+            }
+        };
+
+        let mut polygons: Vec<(SmallVec<[usize; 4]>, usize)> = Vec::new();
+        for (k, &own) in sector_faces.iter().enumerate() {
+            for i in 0..h {
+                for j in 0..h {
+                    let quad = smallvec![
+                        node(k, i, j),
+                        node(k, i + 1, j),
+                        node(k, i + 1, j + 1),
+                        node(k, i, j + 1)
+                    ];
+                    polygons.push((quad, own));
+                }
+            }
+            if !even {
+                let other = before(k);
+                let source = match kind {
+                    PatchKind::EdgeJunction => own.min(sector_faces[other]),
+                    PatchKind::VertexCut => own,
+                };
+                for i in 0..h {
+                    let quad = smallvec![
+                        node(k, i, h),
+                        node(k, i + 1, h),
+                        node(other, h, i + 1),
+                        node(other, h, i)
+                    ];
+                    polygons.push((quad, source));
+                }
+            }
+        }
+        if !even {
+            polygons.push(((0..m).map(|k| node(k, h, h)).collect(), center_donor));
+        }
+
+        let mut neighbours = vec![SmallVec::new(); interior_count];
+        for (polygon, _) in &polygons {
+            for (i, &a) in polygon.iter().enumerate() {
+                let b = polygon[(i + 1) % polygon.len()];
+                for (from, to) in [(a, b), (b, a)] {
+                    if from >= rim && !neighbours[from - rim].contains(&to) {
+                        neighbours[from - rim].push(to);
+                    }
+                }
+            }
+        }
+        Self {
+            boundary: rails.iter().flat_map(|r| r[..n].iter().copied()).collect(),
+            interior_count,
+            polygons,
+            neighbours,
+            segments: n,
+        }
+    }
+
+    /// Interior values that each equal the mean of their neighbours, given the boundary values:
+    /// the discrete Laplace equation, solved by successive over-relaxation.
+    fn relax(&self, boundary: &[Vec3]) -> Vec<Vec3> {
+        let rim = boundary.len();
+        let mean = boundary.iter().fold(Vec3::ZERO, |sum, &p| sum + p) / rim as f64;
+        let spread = boundary.iter().map(|&p| (p - mean).len()).fold(0.0, f64::max);
+        let mut values = boundary.to_vec();
+        values.resize(rim + self.interior_count, mean);
+        // The best factor for a square grid with this many steps across.
+        let factor = 2.0 / (1.0 + (PI / self.segments as f64).sin());
+        for _ in 0..200 + 20 * self.segments {
+            let mut change = 0.0_f64;
+            for (i, around) in self.neighbours.iter().enumerate() {
+                let sum = around.iter().fold(Vec3::ZERO, |sum, &node| sum + values[node]);
+                let step = (sum / around.len() as f64 - values[rim + i]) * factor;
+                values[rim + i] += step;
+                change = change.max(step.len());
+            }
+            if change <= 1e-14 * spread {
+                break;
+            }
+        }
+        values.split_off(rim)
+    }
+}
+
+/// Affine frame of a corner where three profiled strips meet: the rounded corner is the surface
+/// `x^r + y^r + z^r = 1` in it, and its three unit points are the sector corners.
+struct TripleFrame {
+    center: Vec3,
+    axes: [Vec3; 3],
+    /// The profile that all three rails follow.
+    profile: Vec<[f64; 2]>,
+    shape: f64,
+}
+
+impl TripleFrame {
+    /// Recover the frame from the boundary points. Each rail is an affine image of the profile
+    /// and so has a centre of its own; the frame uses their mean. Returns `None` for a straight
+    /// profile, which has no centre, and if the frame is flat or the centres are far apart.
+    fn new(boundary: &[Vec3], segments: usize, shape: f64) -> Option<Self> {
+        let profile = sample_superellipse_2d(segments, shape);
+        let mid = segments / 2;
+        let [u, v] = profile[mid];
+        let bulge = 1.0 - u - v;
+        if bulge.abs() < 1e-6 {
+            return None;
+        }
+        let corners = [0, 1, 2].map(|k| boundary[k * segments]);
+        let centers = [0, 1, 2].map(|k| {
+            let on_rail = boundary[k * segments + mid];
+            (on_rail - corners[k] * u - corners[(k + 1) % 3] * v) / bulge
+        });
+        let center = (centers[0] + centers[1] + centers[2]) / 3.0;
+        let axes = corners.map(|c| c - center);
+        let shortest = axes.iter().map(|a| a.len()).fold(f64::INFINITY, f64::min);
+        let volume = axes[0].cross(axes[1]).dot(axes[2]).abs();
+        let sizes = axes[0].len() * axes[1].len() * axes[2].len();
+        let agree = centers.iter().all(|&c| (c - center).len() <= 0.5 * shortest);
+        (agree && volume > 1e-3 * sizes).then_some(Self { center, axes, profile, shape })
+    }
+
+    /// Interior positions on the surface.
+    ///
+    /// Every node gets a direction from the centre, relaxed between the directions of the
+    /// boundary, and is placed where that ray meets the surface. Seen from the centre, each node
+    /// lies among its neighbours inside a triangle, so the net does not fold (Tutte's embedding).
+    /// If the three centres differ, the boundary is slightly off the surface; that error is spread
+    /// smoothly over the interior.
+    fn interior(&self, layout: &PatchLayout, boundary: &[Vec3], segments: usize) -> Vec<Vec3> {
+        let local: Vec<Vec3> = (0..boundary.len())
+            .map(|i| {
+                let (k, [u, v]) = (i / segments, self.profile[i % segments]);
+                let mut p = [0.0; 3];
+                p[k] = u;
+                p[(k + 1) % 3] = v;
+                Vec3::from_array(p)
+            })
+            .collect();
+        let error: Vec<Vec3> =
+            boundary.iter().zip(&local).map(|(&p, &l)| p - self.to_world(l)).collect();
+        let directions: Vec<Vec3> = local.iter().map(|l| l.normalized()).collect();
+        layout
+            .relax(&directions)
+            .into_iter()
+            .zip(layout.relax(&error))
+            .map(|(direction, shift)| self.to_world(self.project(direction)) + shift)
+            .collect()
+    }
+
+    fn to_world(&self, p: Vec3) -> Vec3 {
+        self.center + self.axes[0] * p.x + self.axes[1] * p.y + self.axes[2] * p.z
+    }
+
+    /// Where the ray along `direction`, which has no negative coordinate, meets the surface.
+    /// The limits are the centre itself for shape 0 and the outer corner's three planes for 1.
+    fn project(&self, direction: Vec3) -> Vec3 {
+        let largest = direction.x.max(direction.y).max(direction.z);
+        if self.shape <= 0.0 || largest <= 0.0 {
+            return Vec3::ZERO;
+        }
+        let d = direction / largest;
+        if self.shape >= 1.0 {
+            return d;
+        }
+        let r = superellipse_exponent(self.shape);
+        d / (d.x.powf(r) + d.y.powf(r) + d.z.powf(r)).powf(1.0 / r)
+    }
 }
 
 /// Ensure polygon `poly` has positive Newell normal alignment with outward reference `n_ref`.
@@ -2693,5 +2523,44 @@ fn tag_planar_bevel_surfaces(out: &mut PolyMesh) {
             let sid = out.add_surface(AnalyticSurface::plane(p0, fnrm));
             out.faces[fi].surface = Some(SurfaceRef::new(sid, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_lies_on_its_curve_and_is_symmetric() {
+        for shape in [1e-6, 0.05, 0.125, 0.2, 0.25, 0.3, 0.5, 0.6, 0.9, 0.999] {
+            for segments in 1..=13 {
+                let points = sample_superellipse_2d(segments, shape);
+                assert_eq!(points.len(), segments + 1);
+                assert_eq!((points[0], points[segments]), ([1.0, 0.0], [0.0, 1.0]));
+                let r = superellipse_exponent(shape);
+                for (i, &[x, y]) in points.iter().enumerate() {
+                    assert_eq!([y, x], points[segments - i]);
+                    let error = (x.powf(r) + y.powf(r) - 1.0).abs();
+                    assert!(error < 1e-12 * r.max(1.0), "shape {shape}, sample {i}: {error}");
+                }
+                assert!(points.windows(2).all(|w| w[0][0] >= w[1][0] && w[0][1] <= w[1][1]));
+            }
+        }
+    }
+
+    #[test]
+    fn profile_special_cases() {
+        let close = |a: [f64; 2], b: [f64; 2]| {
+            (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12
+        };
+        for i in 0..=5 {
+            let angle = PI / 10.0 * i as f64;
+            assert!(close(sample_superellipse_2d(5, 0.5)[i], [angle.cos(), angle.sin()]));
+            let t = i as f64 / 5.0;
+            assert!(close(sample_superellipse_2d(5, 0.25)[i], [1.0 - t, t]));
+        }
+        assert_eq!(sample_superellipse_2d(4, 0.0)[2], [0.0, 0.0]);
+        assert_eq!(sample_superellipse_2d(4, 1.0)[2], [1.0, 1.0]);
+        assert!((superellipse_exponent(0.125) - 2.0 / 3.0).abs() < 1e-15);
     }
 }

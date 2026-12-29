@@ -11,61 +11,61 @@ fn issue_898_bevel_superellipse_shape_in_sculta_pipe() {
     // Default shape=0.5 matches existing circular bevel identically.
     let mut s_def = Scene::new();
     let mut s_half = Scene::new();
-    let outline = "[(0.2*cos(i*pi/24), 0.3*sin(i*pi/24)) for i in range(48)]";
+    let outline = "[(0.31*cos(k*pi/30) + 0.04*cos(k*pi/15), 0.22*sin(k*pi/30)) for k in range(60)]";
     eval_script_typed(
         &mut s_def,
         Dialect::Pipe,
-        &format!("seat = extrude2d({outline}, 0, 0.35) | bevel(top_rim, 0.04, segs=12)"),
+        &format!("pad = extrude2d({outline}, 0, 0.12) | bevel(top_rim, 0.03, segs=10)"),
     )
     .expect("eval default bevel");
     eval_script_typed(
         &mut s_half,
         Dialect::Pipe,
-        &format!("seat = extrude2d({outline}, 0, 0.35) | bevel(top_rim, 0.04, segs=12, shape=0.5)"),
+        &format!("pad = extrude2d({outline}, 0, 0.12) | bevel(top_rim, 0.03, segs=10, shape=0.5)"),
     )
     .expect("eval shape=0.5 bevel");
-    let m_def = s_def.get_part("seat").expect("seat def");
-    let m_half = s_half.get_part("seat").expect("seat half");
+    let m_def = s_def.get_part("pad").expect("pad def");
+    let m_half = s_half.get_part("pad").expect("pad half");
     assert_eq!(m_def.verts.len(), m_half.verts.len());
     assert_eq!(m_def.faces.len(), m_half.faces.len());
     for (a, b) in m_def.verts.iter().zip(&m_half.verts) {
         assert!((*a - *b).len() < 1e-12, "shape=0.5 must match default");
     }
 
-    // shape=0.6 (r > 2, G2 zero-curvature join) produces a fuller superellipse shoulder than shape=0.5
-    // and honors segs=12 without clamping to 8.
+    // shape=0.65 (r > 2, G2 zero-curvature join) produces a fuller superellipse shoulder than shape=0.5
+    // and honors segs=11 without clamping to 8.
     let mut s_g2 = Scene::new();
     let obs_g2 = eval_script_typed(
         &mut s_g2,
         Dialect::Pipe,
         &format!(
-            "seat = extrude2d({outline}, 0, 0.35) | bevel(top_rim, 0.04, segs=12, shape=0.6) | bevel(bottom_rim, 0.02, segs=8, shape=0.6)"
+            "pad = extrude2d({outline}, 0, 0.12) | bevel(top_rim, 0.035, segs=11, shape=0.655) | bevel(bottom_rim, 0.02, segs=11, shape=0.655)"
         ),
     )
-    .expect("eval shape=0.6 bevel");
+    .expect("eval shape=0.65 bevel");
     assert!(obs_g2.ok);
     assert!(
         obs_g2.warnings.is_empty(),
-        "segs=12 on top_rim must not clamp: {:?}",
+        "segs=11 on top_rim must not clamp: {:?}",
         obs_g2.warnings
     );
-    let m_g2 = s_g2.get_part("seat").expect("seat g2");
+    let m_g2 = s_g2.get_part("pad").expect("pad g2");
     assert!(MeshInvariants::compute(m_g2).is_valid_solid());
-    // Higher exponent superellipse (shape=0.6) fills more volume near the corner than circular (shape=0.5).
+    // Higher exponent superellipse (shape=0.65) fills more volume near the corner than circular (shape=0.5).
     let mut s_circ_both = Scene::new();
     eval_script_typed(
         &mut s_circ_both,
         Dialect::Pipe,
         &format!(
-            "seat = extrude2d({outline}, 0, 0.35) | bevel(top_rim, 0.04, segs=12, shape=0.5) | bevel(bottom_rim, 0.02, segs=8, shape=0.5)"
+            "pad = extrude2d({outline}, 0, 0.12) | bevel(top_rim, 0.035, segs=11, shape=0.5) | bevel(bottom_rim, 0.02, segs=11, shape=0.5)"
         ),
     )
     .expect("eval shape=0.5 both");
-    let vol_circ = s_circ_both.get_part("seat").expect("seat").signed_volume();
+    let vol_circ = s_circ_both.get_part("pad").expect("pad").signed_volume();
     let vol_g2 = m_g2.signed_volume();
     assert!(
         vol_g2 > vol_circ,
-        "shape=0.6 squircle volume ({vol_g2:.6}) must exceed circular ({vol_circ:.6})"
+        "shape=0.65 squircle volume ({vol_g2:.6}) must exceed circular ({vol_circ:.6})"
     );
 
     // Invalid shape values are rejected cleanly.

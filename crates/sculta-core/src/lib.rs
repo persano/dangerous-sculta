@@ -8,7 +8,7 @@
 //! - Copy-on-write (Arc) transactional snapshots/rollback and automatic topological invariants
 //! - Compact (~100-token) spatial/topological observation & delta channel
 //! - Native binary GLB (glTF 2.0 Y-up), analytic B-Rep STEP AP214, 3MF, OBJ, and binary STL export
-//! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
+//! - A model length unit per scene (default metre) that the 3MF, STEP and GLB exporters honour
 
 mod zfight;
 pub mod label_view;
@@ -45,6 +45,7 @@ pub mod mesh;
 pub mod op_cache;
 pub mod ops;
 pub mod primitives;
+pub mod print_facets;
 pub mod quad_ring;
 pub mod remesh;
 pub mod render;
@@ -53,7 +54,6 @@ pub mod scene;
 pub mod sdf_blend;
 pub mod selector;
 pub(crate) mod simd;
-mod sorting;
 pub mod sketch2d;
 pub mod spatial;
 pub mod step_brep;

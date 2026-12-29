@@ -65,9 +65,9 @@ try {
 
   // 4. "A list of meshes acts as its boolean union wherever a mesh is expected" (SKILL.md, #372).
   const listForms = [
-    "a = union([sphere(0.1, at=(k*0.15,0,0)) for k in range(3)])",
-    "a = sphere(0.1) | add([sphere(0.1, at=(k*0.15,0,0)) for k in range(1,3)])",
-    "a = [sphere(0.1, at=(k*0.15,0,0)) for k in range(3)] | flat()",
+    "beads = union([sphere(0.4, segs=16, at=(0, 0.5 * k, 0.1 * k)) for k in range(4)])",
+    "comb = box(3, 0.5, 0.2) | add([cyl(0.15, 0.7, at=(0.22 * k - 1.2, 0, 0.3)) for k in range(12)])",
+    "chain = [cyl(0.3, 0.4, segs=12, at=(0.45 * k, 0.1 * k, 0)) for k in range(5)] | subsurf(1)",
     "a = [cyl(0.1, 1, at=(i, 0, 0)) for i in range(5)] | flat()",
     "_holes = [cyl(0.2, 1, at=(-0.6,0,0)), box(0.3,0.3,1, at=(0.6,0,0))]\nplate = box(2, 1, 0.2) | cut(_holes)",
   ];

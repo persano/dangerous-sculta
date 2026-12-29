@@ -336,9 +336,8 @@ fn issue_874_off_center_through_hole_imports_watertight() {
 
 #[test]
 fn issue_878_surface_of_linear_extrusion_bezier_imports_watertight() {
-    // Exact build123d / OCCT geometry from #878:
-    // Wire([Edge.make_bezier((0, 0), (5, 8), (10, 0)), Edge.make_line((10, 0), (0, 0))])
-    // extruded by amount=3 along +Z -> 10 x 4 x 3 mm solid with volume -> 80 mm^3.
+    // A planar region between one quadratic Bezier arch and its chord, extruded straight up. Its
+    // curved wall is a SURFACE_OF_LINEAR_EXTRUSION.
     let step = r#"ISO-10303-21;
 HEADER;
 FILE_DESCRIPTION(('Open CASCADE Model'),'2;1');
@@ -496,111 +495,100 @@ fn issue_906_color_fanout_dag_completes_instantly() {
 
 #[test]
 fn issue_855_trimmed_sphere_cap_and_windowed_cylinder_import_watertight() {
-    // 1. Exact OpenCASCADE sphere_cap.step from #855: sphere r=5 cut by plane z=2.
-    //    Expected: watertight cap with z in [2, 5], volume approaching 113.097 mm^3.
-    let sphere_cap_step = r#"ISO-10303-21;
+    // 1. The lower cap of a ball: R = 3.7 at the origin, cut at z = -1.2 (rim radius 3.5). Here the
+    //    pole is the south one, and there is no product data.
+    let sphere_cap_step = "ISO-10303-21;
 HEADER;
-FILE_DESCRIPTION(('Open CASCADE Model'),'2;1');
-FILE_NAME('sphere_cap.step','2026-12-22T15:04:45',('Author'),('Open CASCADE'),'Open CASCADE STEP processor 8.0','Open CASCADE 8.0','Unknown');
-FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+FILE_DESCRIPTION((''),'2;1');
+FILE_NAME('bowl.stp','',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
 ENDSEC;
 DATA;
-#1 = APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#2);
-#2 = APPLICATION_CONTEXT('core data for automotive mechanical design processes');
-#15 = MANIFOLD_SOLID_BREP('SphereCap',#16);
-#16 = CLOSED_SHELL('',(#17,#79));
-#17 = ADVANCED_FACE('',(#18),#33,.T.);
-#18 = FACE_BOUND('',#19,.T.);
-#19 = EDGE_LOOP('',(#20,#51,#52));
-#20 = ORIENTED_EDGE('',*,*,#21,.T.);
-#21 = EDGE_CURVE('',#22,#24,#26,.T.);
-#22 = VERTEX_POINT('',#23);
-#23 = CARTESIAN_POINT('',(4.582575694956,-1.122407331336E-15,2.));
-#24 = VERTEX_POINT('',#25);
-#25 = CARTESIAN_POINT('',(3.061616997868E-16,-7.498798913309E-32,5.));
-#26 = SEAM_CURVE('',#27,(#32,#44),.PCURVE_S1.);
-#27 = CIRCLE('',#28,5.);
-#28 = AXIS2_PLACEMENT_3D('',#29,#30,#31);
-#29 = CARTESIAN_POINT('',(0.,0.,0.));
-#30 = DIRECTION('',(-2.449293598295E-16,-1.,0.));
-#31 = DIRECTION('',(1.,-2.449293598295E-16,0.));
-#32 = PCURVE('',#33,#38);
-#33 = SPHERICAL_SURFACE('',#34,5.);
-#34 = AXIS2_PLACEMENT_3D('',#35,#36,#37);
-#35 = CARTESIAN_POINT('',(0.,0.,0.));
-#36 = DIRECTION('',(0.,0.,1.));
-#37 = DIRECTION('',(1.,0.,0.));
-#38 = DEFINITIONAL_REPRESENTATION('',(#39),#43);
-#39 = LINE('',#40,#41);
-#40 = CARTESIAN_POINT('',(6.28318530718,-6.28318530718));
-#41 = VECTOR('',#42,1.);
-#42 = DIRECTION('',(0.,1.));
-#43 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') );
-#44 = PCURVE('',#33,#45);
-#45 = DEFINITIONAL_REPRESENTATION('',(#46),#50);
-#46 = LINE('',#47,#48);
-#47 = CARTESIAN_POINT('',(0.,-6.28318530718));
-#48 = VECTOR('',#49,1.);
-#49 = DIRECTION('',(0.,1.));
-#50 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') );
-#51 = ORIENTED_EDGE('',*,*,#21,.F.);
-#52 = ORIENTED_EDGE('',*,*,#53,.T.);
-#53 = EDGE_CURVE('',#22,#22,#54,.T.);
-#54 = SURFACE_CURVE('',#55,(#60,#67),.PCURVE_S1.);
-#55 = CIRCLE('',#56,4.582575694956);
-#56 = AXIS2_PLACEMENT_3D('',#57,#58,#59);
-#57 = CARTESIAN_POINT('',(0.,0.,2.));
-#58 = DIRECTION('',(0.,0.,1.));
-#59 = DIRECTION('',(1.,0.,-0.));
-#60 = PCURVE('',#33,#61);
-#61 = DEFINITIONAL_REPRESENTATION('',(#62),#66);
-#62 = LINE('',#63,#64);
-#63 = CARTESIAN_POINT('',(0.,0.411516846067));
-#64 = VECTOR('',#65,1.);
-#65 = DIRECTION('',(1.,0.));
-#66 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') );
-#67 = PCURVE('',#68,#73);
-#68 = PLANE('',#69);
-#69 = AXIS2_PLACEMENT_3D('',#70,#71,#72);
-#70 = CARTESIAN_POINT('',(-10.,-10.,2.));
-#71 = DIRECTION('',(0.,0.,1.));
-#72 = DIRECTION('',(1.,0.,-0.));
-#73 = DEFINITIONAL_REPRESENTATION('',(#74),#78);
-#74 = CIRCLE('',#75,4.582575694956);
-#75 = AXIS2_PLACEMENT_2D('',#76,#77);
-#76 = CARTESIAN_POINT('',(10.,10.));
-#77 = DIRECTION('',(1.,0.));
-#78 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') );
-#79 = ADVANCED_FACE('',(#80),#68,.F.);
-#80 = FACE_BOUND('',#81,.F.);
-#81 = EDGE_LOOP('',(#82));
-#82 = ORIENTED_EDGE('',*,*,#53,.T.);
-#84 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#1=APPLICATION_CONTEXT('automotive design');
+#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#3=MANIFOLD_SOLID_BREP('Bowl',#4);
+#4=CLOSED_SHELL('',(#5,#6));
+#5=ADVANCED_FACE('',(#7),#50,.F.);
+#6=ADVANCED_FACE('',(#8),#51,.T.);
+#7=FACE_BOUND('',#9,.T.);
+#8=FACE_BOUND('',#10,.T.);
+#9=EDGE_LOOP('',(#11));
+#10=EDGE_LOOP('',(#12,#13,#14));
+#11=ORIENTED_EDGE('',*,*,#20,.F.);
+#12=ORIENTED_EDGE('',*,*,#20,.T.);
+#13=ORIENTED_EDGE('',*,*,#21,.T.);
+#14=ORIENTED_EDGE('',*,*,#21,.F.);
+#20=EDGE_CURVE('',#22,#22,#24,.T.);
+#21=EDGE_CURVE('',#22,#23,#25,.T.);
+#22=VERTEX_POINT('',#40);
+#23=VERTEX_POINT('',#41);
+#24=SURFACE_CURVE('',#26,(#28,#29),.PCURVE_S1.);
+#25=SEAM_CURVE('',#27,(#30,#31),.PCURVE_S1.);
+#26=CIRCLE('',#52,3.5);
+#27=CIRCLE('',#54,3.7);
+#28=PCURVE('',#51,#32);
+#29=PCURVE('',#50,#33);
+#30=PCURVE('',#51,#34);
+#31=PCURVE('',#51,#35);
+#32=DEFINITIONAL_REPRESENTATION('',(#36),#60);
+#33=DEFINITIONAL_REPRESENTATION('',(#37),#60);
+#34=DEFINITIONAL_REPRESENTATION('',(#38),#60);
+#35=DEFINITIONAL_REPRESENTATION('',(#39),#60);
+#36=LINE('',#61,#65);
+#37=CIRCLE('',#64,3.5);
+#38=LINE('',#62,#66);
+#39=LINE('',#63,#66);
+#40=CARTESIAN_POINT('',(3.5,0.,-1.2));
+#41=CARTESIAN_POINT('',(2.2E-16,0.,-3.7));
+#42=CARTESIAN_POINT('',(0.,0.,0.));
+#43=CARTESIAN_POINT('',(0.,0.,-1.2));
+#44=DIRECTION('',(0.,0.,1.));
+#45=DIRECTION('',(0.,0.,-1.));
+#46=DIRECTION('',(0.,1.,0.));
+#47=DIRECTION('',(1.,0.,0.));
+#50=PLANE('',#52);
+#51=SPHERICAL_SURFACE('',#53,3.7);
+#52=AXIS2_PLACEMENT_3D('',#43,#45,#47);
+#53=AXIS2_PLACEMENT_3D('',#42,#44,#47);
+#54=AXIS2_PLACEMENT_3D('',#42,#46,#47);
+#60=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('',''));
+#61=CARTESIAN_POINT('',(6.283185307179586,-0.330297354829254));
+#62=CARTESIAN_POINT('',(0.,0.));
+#63=CARTESIAN_POINT('',(6.283185307179586,0.));
+#64=AXIS2_PLACEMENT_2D('',#62,#67);
+#65=VECTOR('',#68,1.);
+#66=VECTOR('',#69,1.);
+#67=DIRECTION('',(1.,0.));
+#68=DIRECTION('',(-1.,0.));
+#69=DIRECTION('',(0.,-1.));
 ENDSEC;
 END-ISO-10303-21;
-"#;
+";
 
     let imported = import_step_bytes(sphere_cap_step.as_bytes()).expect("import sphere_cap");
     assert!(
         imported.is_watertight(),
-        "sphere_cap.step must import strictly watertight: skipped={:?} open={:?}",
+        "the spherical cap must import strictly watertight: skipped={:?} open={:?}",
         imported.skipped_faces,
         imported.open_parts
     );
-    let mesh = imported.scene.get_part("SphereCap").expect("SphereCap");
+    assert_eq!(imported.summary.total_surfaces.get("Sphere"), Some(&1));
+    let mesh = imported.scene.get_part("Bowl").expect("Bowl");
     let inv = MeshInvariants::compute(mesh);
     assert!(inv.is_valid_solid(), "sphere cap invalid: {inv:?}");
     let bb = mesh.aabb();
     assert!(
-        (bb.min.z - 2.0).abs() < 1e-3 && (bb.max.z - 5.0).abs() < 1e-3,
-        "expected z in [2, 5], got [{}, {}]",
+        (bb.min.z + 3.7).abs() < 1e-3 && (bb.max.z + 1.2).abs() < 1e-3,
+        "expected z in [-3.7, -1.2], got [{}, {}]",
         bb.min.z,
         bb.max.z
     );
     let vol = mesh.signed_volume();
+    // pi h^2 (3R - h) / 3 with h = 2.5 is 56.3 mm^3; the full ball has 212.2 mm^3.
+    let cap_volume = std::f64::consts::PI * 6.25 * (3.0 * 3.7 - 2.5) / 3.0;
     assert!(
-        (vol - 113.097).abs() < 5.0,
-        "expected volume near 113.097 mm^3 (not full ball 523.6), got {vol:.3}"
+        (vol - cap_volume).abs() < 0.044 * cap_volume,
+        "expected volume near {cap_volume:.3} mm^3 (not full ball 212.2), got {vol:.3}"
     );
 
     // 2. Cylinder r=5, h=10 minus side window box x in [0, 10], y in [-2, 2], z in [3, 7]
@@ -630,23 +618,26 @@ END-ISO-10303-21;
 
 #[test]
 fn issue_358_analytic_step_seam_free_ref_dir_and_sliver_fallback() {
-    // 1. Stacked coaxial cylinders + groove cut at X = -60.5 vs +60.5 (#358):
-    //    partial cylindrical groove must rotate ref_dir into its angular gap so -60.5 and +60.5
-    //    both export valid STEP with identical face/surface topology.
-    for x in [-60.5_f64, 60.5_f64] {
+    // 1. Two stacked coaxial cylinders with one groove along the smaller one, at X = -21 and +21
+    //    (#358): the groove covers less than a full turn, and its ref_dir must point into the
+    //    angular gap at both mirror positions.
+    for x in [-21.0_f64, 21.0_f64] {
         let mut s = Scene::new();
         eval_script(
             &mut s,
             Dialect::Pipe,
             &format!(
-                "units(\"mm\")\npart = cyl(62, 214, segs=32, z0=0) | add(cyl(87.5, 25, segs=32, z0=213)) | cut(cyl(5, 230, segs=16) | move({x}, 0, 105))"
+                "units(\"mm\")\n\
+                 _foot = cyl(30, 12, segs=64, z0=0)\n\
+                 _neck = cyl(22, 20.5, segs=64, z0=11.5)\n\
+                 post = _foot | add(_neck) | cut(cyl(3, 40, z0=7, at=({x}, 0, 0)))"
             ),
         )
         .expect("eval stacked cyl groove");
         let step = s.export_scene_bytes("step").expect("export STEP");
         let text = std::str::from_utf8(&step).expect("utf8");
         assert!(text.contains("MANIFOLD_SOLID_BREP"), "valid STEP solid");
-        // Verify the r=5 partial groove cylinder's AXIS2_PLACEMENT_3D ref_dir points AWAY from
+        // Verify the r=3 partial groove cylinder's AXIS2_PLACEMENT_3D ref_dir points AWAY from
         // the groove interior (into the missing angular gap), never bisecting the patch.
         assert!(
             text.contains("CYLINDRICAL_SURFACE("),
@@ -654,7 +645,7 @@ fn issue_358_analytic_step_seam_free_ref_dir_and_sliver_fallback() {
         );
     }
 
-    // 2. 45-degree bent flange (#358): exports valid STEP with zero NaN/degenerate faces and
+    // 2. Sheet with a flange bent by 40 degrees (#358): exports valid STEP with zero NaN/degenerate faces and
     //    re-imports watertight with matching volume.
     let mut s_flange = Scene::new();
     eval_script(
@@ -662,25 +653,33 @@ fn issue_358_analytic_step_seam_free_ref_dir_and_sliver_fallback() {
         Dialect::Pipe,
         r#"
 units("mm")
-_base = box(80, 33.561, 1.5, z0=0) | move(40, 18.023, 0)
-_front = extrude2d([(-0.02, 0), (0, 0), (0.392, 0.026), (0.776, 0.102), (1.148, 0.228), (1.5, 0.402), (1.826, 0.62), (2.121, 0.879), (11.849, 10.607), (10.789, 11.667), (1.061, 1.939), (0.913, 1.81), (0.75, 1.701), (0.574, 1.614), (0.388, 1.551), (0.196, 1.513), (0, 1.5), (-0.02, 1.5)], -80, 0) | rot(90, 0, 0) | rot(0, 0, 270) | move(0, 1.243, 0)
-part = _base | add(_front)
+t = 2
+ri = 3
+ro = ri + t
+leg = 12
+# Side view of the flange: a 0.2 tab into the sheet, eight 5-degree steps of the bend, a straight leg.
+_outer = [(ro * sin(rad(5 * k)), ro - ro * cos(rad(5 * k))) for k in range(9)]
+_inner = [(ri * sin(rad(40 - 5 * k)), ro - ri * cos(rad(40 - 5 * k))) for k in range(9)]
+_tip = [(r * sin(rad(40)) + leg * cos(rad(40)), ro - r * cos(rad(40)) + leg * sin(rad(40))) for r in [ro, ri]]
+_side = [(-0.2, 0)] + _outer + _tip + _inner + [(-0.2, t)]
+_flange = extrude2d(_side, -12, 12) | rot(90, 0, 0) | move(20, 0, 0)
+bracket = box(40, 24, t, z0=0) | add(_flange)
 "#,
     )
-    .expect("eval 45-deg flange");
+    .expect("eval bent flange");
     let step_flange = s_flange.export_scene_bytes("step").expect("export flange STEP");
     let imp_flange = import_step_bytes(&step_flange).expect("import flange STEP");
     assert!(
         imp_flange.is_watertight(),
-        "45-deg flange STEP must round-trip watertight: skipped={:?} open={:?}",
+        "bent flange STEP must round-trip watertight: skipped={:?} open={:?}",
         imp_flange.skipped_faces,
         imp_flange.open_parts,
     );
-    let v_orig = s_flange.get_part("part").unwrap().signed_volume();
-    let v_imp = imp_flange.scene.get_part("part").unwrap().signed_volume();
+    let v_orig = s_flange.get_part("bracket").unwrap().signed_volume();
+    let v_imp = imp_flange.scene.get_part("bracket").unwrap().signed_volume();
     assert!(
         (v_imp - v_orig).abs() < 1.0,
-        "45-deg flange volume mismatch: orig={v_orig:.2}, imp={v_imp:.2}"
+        "bent flange volume mismatch: orig={v_orig:.2}, imp={v_imp:.2}"
     );
 
     // 3. Three equal-radius crossing cylinders (#358): exports valid STEP with verified edges.
@@ -688,7 +687,7 @@ part = _base | add(_front)
     eval_script(
         &mut s_cross,
         Dialect::Pipe,
-        "p = cyl(0.5, 4, axis=x) | add(cyl(0.5, 4, axis=y)) | add(cyl(0.5, 4))",
+        "units(\"mm\")\nhub = cyl(2.5, 14) | add(cyl(2.5, 14, axis=x)) | add(cyl(2.5, 14, axis=y))",
     )
     .expect("eval 3 crossing cylinders");
     let step_cross = s_cross.export_scene_bytes("step").expect("export 3-cyl STEP");

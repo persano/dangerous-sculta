@@ -1,12 +1,11 @@
 //! Watertight, manifold, semantically tagged primitive & procedural generators.
 //! All primitives follow Z-up right-handed coordinates with exact outward winding.
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
 use smallvec::smallvec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
@@ -403,92 +402,66 @@ pub fn make_sphere_with_max_segs(
     m
 }
 
-/// Maximum subdivision level of [`make_icosphere`]: 20 * 4^5 = 20,480 faces.
+/// Highest subdivision level of [`make_icosphere`]; higher requests are capped to it.
 pub const MAX_ICOSPHERE_SUBDIV: usize = 5;
 
-/// Number of triangles an icosphere at `subdiv` has: 20 * 4^subdiv.
+/// Number of triangles an icosphere has at level `subdiv` (not capped, saturating).
 pub fn icosphere_face_count(subdiv: usize) -> usize {
-    20usize.saturating_mul(4usize.saturating_pow(subdiv.min(31) as u32))
+    let growth = u32::try_from(subdiv).map_or(usize::MAX, |n| 4usize.saturating_pow(n));
+    growth.saturating_mul(20)
 }
 
-/// Icosphere centered at the origin: the 12 vertices and 20 faces of an icosahedron, each triangle
-/// split into four per subdivision level with the new vertices pushed out to the radius.
+/// Sphere of near-uniform triangles: a regular icosahedron whose triangles are split in four
+/// `subdiv` times (at most [`MAX_ICOSPHERE_SUBDIV`]), with every vertex on the sphere.
 pub fn make_icosphere(radius: f64, subdiv: usize, op_id: u32) -> PolyMesh {
     if !radius.is_finite() || radius <= 1e-9 {
         return PolyMesh::new();
     }
     let subdiv = subdiv.min(MAX_ICOSPHERE_SUBDIV);
-    let t = (1.0 + 5.0_f64.sqrt()) * 0.5;
-    let mut verts = vec![
-        Vec3::new(-1.0, t, 0.0),
-        Vec3::new(1.0, t, 0.0),
-        Vec3::new(-1.0, -t, 0.0),
-        Vec3::new(1.0, -t, 0.0),
-        Vec3::new(0.0, -1.0, t),
-        Vec3::new(0.0, 1.0, t),
-        Vec3::new(0.0, -1.0, -t),
-        Vec3::new(0.0, 1.0, -t),
-        Vec3::new(t, 0.0, -1.0),
-        Vec3::new(t, 0.0, 1.0),
-        Vec3::new(-t, 0.0, -1.0),
-        Vec3::new(-t, 0.0, 1.0),
-    ];
-    for v in &mut verts {
-        *v = v.normalized() * radius;
+    let on_sphere = |p: Vec3| p.normalized() * radius;
+
+    // Corners of the icosahedron with edge length 2: cyclic permutations of (0, ±1, ±golden).
+    let golden = 0.5 * (1.0 + 5.0_f64.sqrt());
+    let mut corners: Vec<Vec3> = Vec::with_capacity(12);
+    for (s, t) in [(1.0, golden), (-1.0, golden), (1.0, -golden), (-1.0, -golden)] {
+        corners.extend([Vec3::new(0.0, s, t), Vec3::new(s, t, 0.0), Vec3::new(t, 0.0, s)]);
     }
-    let mut faces: Vec<[usize; 3]> = vec![
-        [0, 11, 5],
-        [0, 5, 1],
-        [0, 1, 7],
-        [0, 7, 10],
-        [0, 10, 11],
-        [1, 5, 9],
-        [5, 11, 4],
-        [11, 10, 2],
-        [10, 7, 6],
-        [7, 1, 8],
-        [3, 9, 4],
-        [3, 4, 2],
-        [3, 2, 6],
-        [3, 6, 8],
-        [3, 8, 9],
-        [4, 9, 5],
-        [2, 4, 11],
-        [6, 2, 10],
-        [8, 6, 7],
-        [9, 8, 1],
-    ];
-    for _ in 0..subdiv {
-        let mut mids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut next = Vec::with_capacity(faces.len() * 4);
-        for tri in &faces {
-            let mut mid = [0usize; 3];
-            for k in 0..3 {
-                let a = tri[k];
-                let b = tri[(k + 1) % 3];
-                let key = if a < b { (a, b) } else { (b, a) };
-                mid[k] = *mids.entry(key).or_insert_with(|| {
-                    verts.push((verts[a] + verts[b]).normalized() * radius);
-                    verts.len() - 1
-                });
+    // Its faces are exactly the corner triples at mutual distance 2.
+    let adjacent = |i: usize, j: usize| ((corners[i] - corners[j]).len_sq() - 4.0).abs() < 1e-6;
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(20);
+    for i in 0..12 {
+        for j in (i + 1)..12 {
+            for k in (j + 1)..12 {
+                if adjacent(i, j) && adjacent(j, k) && adjacent(k, i) {
+                    let outward = corners[i].dot(corners[j].cross(corners[k])) > 0.0;
+                    tris.push(if outward { [i, j, k] } else { [i, k, j] });
+                }
             }
-            let [ab, bc, ca] = mid;
-            next.push([tri[0], ab, ca]);
-            next.push([tri[1], bc, ab]);
-            next.push([tri[2], ca, bc]);
-            next.push([ab, bc, ca]);
         }
-        faces = next;
     }
+
     let mut m = PolyMesh::new();
-    for &v in &verts {
-        m.add_vert(v);
+    m.verts = corners.into_iter().map(on_sphere).collect();
+    for _ in 0..subdiv {
+        // Looked up only, never iterated, so numbering follows the triangle order.
+        let mut mid_of: HashMap<(usize, usize), usize> = HashMap::with_capacity(tris.len() * 3 / 2);
+        let mut finer = Vec::with_capacity(tris.len() * 4);
+        for [a, b, c] in tris {
+            let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(p, q)| {
+                *mid_of.entry(crate::mesh::edge_key(p, q)).or_insert_with(|| {
+                    let mid = (m.verts[p] + m.verts[q]) * 0.5;
+                    m.add_vert(on_sphere(mid))
+                })
+            });
+            finer.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+        }
+        tris = finer;
     }
-    for tri in &faces {
-        m.add_face(
-            smallvec![tri[0], tri[1], tri[2]],
+    for t in tris {
+        m.add_face_with_tag(
+            smallvec::SmallVec::from_slice(&t),
             op_id,
-            Some("surface"),
+            Some(&crate::mesh::Tag::STATIC_SURFACE),
         );
     }
     m.ensure_outward_winding();
@@ -640,12 +613,16 @@ pub fn make_revolve_with_max_segs(
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
-    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| !p.0.is_finite() || !p.1.is_finite()) {
-        return Err(format!("revolve: profile point {i} ({r}, {z}) is not finite"));
+    for (i, &(r, z)) in profile.iter().enumerate() {
+        if !r.is_finite() || !z.is_finite() {
+            return Err(format!(
+                "revolve: profile point {i} is not finite (r={r}, z={z})"
+            ));
+        }
     }
-    if let Some((i, &(r, z))) = profile.iter().enumerate().find(|(_, p)| p.0 < 0.0) {
+    if let Some((i, (r, _))) = profile.iter().enumerate().find(|(_, p)| p.0 < 0.0) {
         return Err(format!(
-            "revolve: profile point {i} ({r}, {z}) has a negative radius; radii must be >= 0 (the profile is (r, z) on one side of the axis)"
+            "revolve: profile point {i} has a negative radius ({r}); keep the outline at r >= 0"
         ));
     }
     let segs = segs.clamp(3, max_segs.clamp(3, MAX_CHORD_SEGS));
@@ -1261,48 +1238,18 @@ pub(crate) fn tag_sweep_or_loft_planar_surfaces(m: &mut PolyMesh) {
 /// Sweep a circular tube along a 3D polyline using twist-free parallel transport frames and miter
 /// joints (see `add_sweep_rings`).
 pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, op_id: u32) -> Result<PolyMesh, String> {
-    if !radius.is_finite() || radius <= 1e-9 {
-        return Err(format!("tube requires radius > 0 (got {radius})"));
-    }
-    if points.len() < 2 {
-        return Err("tube requires at least 2 path points".into());
-    }
-    if points.len() > 256 {
-        return Err("tube path exceeds maximum of 256 points".into());
-    }
-    if let Some(bad) = points.iter().position(|p| !p.is_finite()) {
-        return Err(format!("tube: path point {bad} is not finite"));
-    }
-    // Repeated consecutive points carry no direction and would stack two rings on one spot;
-    // a path that returns to its first point is a closed loop (no caps), not two overlapping ends.
-    let same_tol_sq = (radius * 1e-6).powi(2);
-    let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
-    for &p in points {
-        if cleaned.last().is_none_or(|q| (p - *q).len_sq() > same_tol_sq) {
-            cleaned.push(p);
-        }
-    }
-    let mut closed = closed;
-    if cleaned.len() >= 3 && (cleaned[0] - cleaned[cleaned.len() - 1]).len_sq() <= same_tol_sq {
-        cleaned.pop();
-        closed = true;
-    }
-    if cleaned.len() < 2 || (closed && cleaned.len() < 3) {
+    let (path, closed) = crate::curves::tidy_tube_path(points, radius, closed)?;
+    let needed = crate::curves::min_tube_points(closed);
+    if path.len() < needed {
         return Err(format!(
-            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
-            cleaned.len()
+            "tube: path needs at least {needed} distinct points (got {})",
+            path.len()
         ));
     }
-    let points: &[Vec3] = &cleaned;
+    let points = path.as_slice();
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
-    let circle: Vec<(f64, f64)> = (0..ring_segs)
-        .map(|j| {
-            let a = 2.0 * PI * (j as f64) / (ring_segs as f64);
-            let (s, c) = a.sin_cos();
-            (radius * c, radius * s)
-        })
-        .collect();
+    let circle = crate::curves::tube_ring(radius, ring_segs);
     let mut m = PolyMesh::new();
     let rings = add_sweep_rings(&mut m, points, closed, Vec3::Y, None, "tube", &|_| circle.clone())?;
 
@@ -1336,7 +1283,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     m.ensure_outward_winding();
     if crate::boolean::has_self_intersections(&m) {
         return Err(format!(
-            "tube: sweep self-intersects (the path folds back or turns tighter than radius {radius} allows; widen the turn or reduce r)"
+            "tube: the surface self-intersects at radius {radius}; use a smaller radius or a gentler path"
         ));
     }
     // Tag each straight cylindrical tube segment (exact even across mitered elbow joints!) and planar caps.
@@ -1810,7 +1757,7 @@ pub fn make_loft_interp(
         }
     }
     let mut ordered = sections.to_vec();
-    ordered.sort_shared_by(|a, b| a.0.total_cmp(&b.0));
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
     if let Some(pair) = ordered.windows(2).find(|pair| pair[0].0 == pair[1].0) {
         return Err(format!(
             "loft requires distinct section elevations (z={} is repeated)",
@@ -2612,28 +2559,30 @@ pub(crate) fn text_glyph_5x7(ch: char) -> [u8; 7] {
             '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
             '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
             ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+            // Punctuation, drawn for this font: brackets, slashes and angles are mirror images.
             '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
             '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
-            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-            ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
+            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b00100, 0b01000],
+            ';' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b00100, 0b01000],
             '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
             '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
             '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-            '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+            '*' => [0b00000, 0b10101, 0b01110, 0b00100, 0b01110, 0b10101, 0b00000],
             '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
             '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
             ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
             '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
             ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-            '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+            '#' => [0b00000, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b00000],
             '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-            '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
-            '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110],
-            '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
-            '"' => [0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000],
-            '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
-            '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
-            '$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
+            '&' => [0b01100, 0b10010, 0b10010, 0b01100, 0b10011, 0b10010, 0b01101],
+            '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01111],
+            '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '<' => [0b00000, 0b00011, 0b01100, 0b10000, 0b01100, 0b00011, 0b00000],
+            '>' => [0b00000, 0b11000, 0b00110, 0b00001, 0b00110, 0b11000, 0b00000],
+            // The letter S with a bar down its middle.
+            '$' => [0b01111, 0b10100, 0b10100, 0b01110, 0b00101, 0b00101, 0b11110],
             _ => [0; 7],
         }
 }
@@ -2699,7 +2648,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
         }
     }
     if !unsupported.is_empty() {
-        let list: Vec<String> = unsupported
+        let listed = unsupported
             .iter()
             .map(|c| {
                 if c.is_control() {
@@ -2708,10 +2657,10 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
                     format!("'{c}'")
                 }
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .join(" ");
         return Err(format!(
-            "text3d: unsupported character(s) {} (built-in 5x7 font supports ASCII A-Z, 0-9, punctuation, and Latin-1 accents; transliterate to ASCII)",
-            list.join(" ")
+            "text3d: unsupported character(s) {listed} (built-in 5x7 font supports ASCII A-Z, 0-9, punctuation, and Latin-1 accents; transliterate to ASCII)"
         ));
     }
     let cell = height / 7.0;

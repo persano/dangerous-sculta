@@ -71,8 +71,12 @@ fn build_winding_plan(loops: &[&[usize]], strict: bool) -> Result<WindingPlan, S
         }
     }
 
+    // On a one-sided surface the faces that end up flipped, and the edge or cycle an error names,
+    // depend on the order of the edges, so fix it.
+    let mut edges: Vec<_> = adj_edges.iter().collect();
+    edges.sort_unstable_by_key(|&(&edge, _)| edge);
     let mut face_adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nf];
-    for (&(u, v), list) in &adj_edges {
+    for (&(u, v), list) in edges {
         if list.len() > 2 {
             if strict {
                 return Err(format!(

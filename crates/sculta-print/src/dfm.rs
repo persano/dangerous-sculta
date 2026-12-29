@@ -1201,10 +1201,16 @@ pub fn audit_mesh(
                 dsu_union(&mut dsu, u, v);
             }
         }
-        let mut plateau_verts: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Plateaus in order of their lowest vertex: the report gives the location of the first island.
+        let mut plateau_of_root: HashMap<usize, usize> = HashMap::new();
+        let mut plateau_verts: Vec<Vec<usize>> = Vec::new();
         for vi in 0..n_verts {
             let root = dsu_find(&mut dsu, vi);
-            plateau_verts.entry(root).or_default().push(vi);
+            let plateau = *plateau_of_root.entry(root).or_insert(plateau_verts.len());
+            if plateau == plateau_verts.len() {
+                plateau_verts.push(Vec::new());
+            }
+            plateau_verts[plateau].push(vi);
         }
 
         // Build vertex->neighbors adjacency from edge keys
@@ -1224,7 +1230,7 @@ pub fn audit_mesh(
             }
         }
 
-        for p_verts in plateau_verts.values() {
+        for p_verts in &plateau_verts {
             let z_p = p_verts
                 .iter()
                 .map(|&vi| mesh.verts[vi].z)
@@ -1409,7 +1415,10 @@ pub fn audit_mesh(
             }
         }
         let mut vert_neighbors: Vec<Vec<(usize, f64)>> = vec![Vec::new(); mesh.verts.len()];
-        for &(u, v) in adj.edge_faces.keys() {
+        // The ridge search keeps a limited number of vertices, so which ones it sees must not vary.
+        let mut edges: Vec<(usize, usize)> = adj.edge_faces.keys().copied().collect();
+        edges.sort_unstable();
+        for (u, v) in edges {
             if u < mesh.verts.len() && v < mesh.verts.len() && u != v {
                 let len = (mesh.verts[v] - mesh.verts[u]).len();
                 if len.is_finite() {

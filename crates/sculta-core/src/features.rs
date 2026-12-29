@@ -4,12 +4,12 @@
 //! `.glb`, `.obj`, and `.stl` meshes) so AI agents can query mounting planes, cylindrical
 //! bores/bosses, symmetry, and wall thickness without blind coordinate guesswork.
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::AnalyticSurface;
 use crate::bvh4::Bvh4;
 use crate::import::pos_key_hash;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
+use crate::spatial::closest_pt_on_tri;
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -538,59 +538,62 @@ fn segment_coplanar_patches(
     (patches, patch_of_face)
 }
 
-/// Faces of one oriented analytic cylinder, in face order.
-pub(crate) struct CylinderFaces {
-    pub(crate) surf: AnalyticSurface,
-    pub(crate) same_sense: bool,
-    pub(crate) faces: Vec<usize>,
+/// Faces lying on one oriented cylinder.
+pub(crate) struct CylinderGroup {
+    /// Surface of the first face found, representing the group.
+    pub surf: AnalyticSurface,
+    pub same_sense: bool,
+    /// Face indices, ascending.
+    pub faces: Vec<usize>,
 }
 
-/// Group faces by canonical oriented analytic cylinder (merges CSG-split pieces of the same
-/// bore/boss).
+/// Group the faces accepted by `include` that carry a valid analytic cylinder, joining each to the
+/// first group on the same oriented cylinder within `merge_tol`. Groups are in first-face order.
 pub(crate) fn group_cylinder_faces(
     mesh: &PolyMesh,
-    face_ok: &dyn Fn(usize) -> bool,
+    include: impl Fn(usize) -> bool,
     merge_tol: f64,
-) -> Vec<CylinderFaces> {
-    let mut groups: Vec<CylinderFaces> = Vec::new();
-    // Many faces share one surface record: match each record against the groups only once.
+) -> Vec<CylinderGroup> {
+    let mut groups: Vec<CylinderGroup> = Vec::new();
+    // Representatives never change, so the answer for a surface and orientation is reusable.
     let mut group_of: HashMap<(u32, bool), usize> = HashMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let Some(sr) = f.surface.filter(|_| face_ok(fi)) else {
+        let Some(sr) = f.surface.filter(|_| include(fi)) else {
             continue;
         };
-        if let Some(&gi) = group_of.get(&(sr.id, sr.same_sense)) {
-            groups[gi].faces.push(fi);
-            continue;
-        }
-        let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
-            continue;
-        };
-        if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
-            continue;
-        }
-        let gi = groups
-            .iter()
-            .position(|g| {
+        let known = group_of.get(&(sr.id, sr.same_sense)).copied();
+        let gi = if let Some(gi) = known {
+            gi
+        } else {
+            let Some(&surf) = mesh.surfaces.get(sr.id as usize) else {
+                continue;
+            };
+            if !matches!(surf, AnalyticSurface::Cylinder { .. }) || !surf.is_valid() {
+                continue;
+            }
+            let matching = groups.iter().position(|g| {
                 g.surf
                     .same_oriented_quadric(g.same_sense, &surf, sr.same_sense, merge_tol)
-            })
-            .unwrap_or(groups.len());
-        if gi == groups.len() {
-            groups.push(CylinderFaces {
-                surf,
-                same_sense: sr.same_sense,
-                faces: Vec::new(),
             });
-        }
+            let gi = matching.unwrap_or_else(|| {
+                groups.push(CylinderGroup {
+                    surf,
+                    same_sense: sr.same_sense,
+                    faces: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            group_of.insert((sr.id, sr.same_sense), gi);
+            gi
+        };
         groups[gi].faces.push(fi);
-        group_of.insert((sr.id, sr.same_sense), gi);
     }
     groups
 }
 
-/// Extent of `faces` along `axis`. `None` with fewer than 6 vertices or when a vertex left the
-/// cylinder (guards against deformed meshes).
+/// Extent of `faces` along the unit `axis` of a cylinder, as `(min, max)` of `vertex · axis`
+/// measured from the world origin. `None` with fewer than 6 distinct vertices, or when a vertex is
+/// off the cylinder because the mesh was deformed after the surface was attached.
 pub(crate) fn cylinder_axial_span(
     mesh: &PolyMesh,
     faces: &[usize],
@@ -638,7 +641,7 @@ fn detect_analytic_cylinders(
     }
     let merge_tol = (1e-4 * diag).max(1e-7);
 
-    let groups = group_cylinder_faces(mesh, &|fi| face_valid[fi], merge_tol);
+    let groups = group_cylinder_faces(mesh, |fi| face_valid[fi], merge_tol);
 
     let mut out = Vec::new();
     for g in groups {
@@ -659,7 +662,8 @@ fn detect_analytic_cylinders(
         let u = ref_v.cross(axis).normalized();
         let v = axis.cross(u);
 
-        let Some((t_min, t_max)) = cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
+        let Some((t_min, t_max)) =
+            cylinder_axial_span(mesh, &g.faces, origin, axis, radius, diag)
         else {
             continue;
         };
@@ -677,7 +681,7 @@ fn detect_analytic_cylinders(
                 d.dot(v).atan2(d.dot(u))
             })
             .collect();
-        angles.sort_shared_by(|a, b| a.total_cmp(b));
+        angles.sort_by(f64::total_cmp);
         let mut gaps: Vec<f64> = Vec::with_capacity(angles.len());
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -687,7 +691,7 @@ fn detect_analytic_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_shared_by(|a, b| a.total_cmp(b));
+        gaps.sort_by(f64::total_cmp);
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -992,7 +996,7 @@ fn detect_cylinders(
             let c = patches[pid].centroid;
             angles.push((c.dot(v) - cy).atan2(c.dot(u) - cx));
         }
-        angles.sort_shared_by(|a, b| a.total_cmp(b));
+        angles.sort_by(f64::total_cmp);
         gaps.clear();
         for i in 0..angles.len() {
             let gap = if i + 1 < angles.len() {
@@ -1002,7 +1006,7 @@ fn detect_cylinders(
             };
             gaps.push(gap.max(0.0));
         }
-        gaps.sort_shared_by(|a, b| a.total_cmp(b));
+        gaps.sort_by(f64::total_cmp);
         let max_gap = *gaps.last().unwrap_or(&std::f64::consts::TAU);
         let med_gap = gaps[gaps.len() / 2];
         let is_full_ring = max_gap <= 52.0_f64.to_radians() && max_gap <= (1.6 * med_gap).max(1e-6);
@@ -1103,7 +1107,7 @@ fn detect_cylinders(
     }
 
     // Deterministic sort: bores before bosses, then descending radius, then coordinates.
-    cylinders.sort_shared_by(|a, b| {
+    cylinders.sort_by(|a, b| {
         let ka = if a.kind == "bore" { 0 } else { 1 };
         let kb = if b.kind == "bore" { 0 } else { 1 };
         ka.cmp(&kb)
@@ -1117,25 +1121,25 @@ fn detect_cylinders(
     (cylinders, claimed)
 }
 
+/// Point that represents face `fi` in ray queries: its `centroid` when that lies on the face (within
+/// `tolerance`), else the centroid of the largest triangle, as a concave face can enclose empty space.
 fn face_surface_point(mesh: &PolyMesh, fi: usize, centroid: Vec3, tolerance: f64) -> Vec3 {
-    let mut largest = None;
-    let mut largest_area_sq = 0.0;
+    let mut largest: Option<(f64, Vec3)> = None;
     for [a, b, c] in mesh.triangulate_face(fi) {
-        let (a, b, c) = (mesh.verts[a], mesh.verts[b], mesh.verts[c]);
-        let area_sq = (b - a).cross(c - a).len_sq();
-        if !area_sq.is_finite() || area_sq <= 0.0 {
+        let [a, b, c] = [mesh.verts[a], mesh.verts[b], mesh.verts[c]];
+        let doubled_area = (b - a).cross(c - a);
+        if doubled_area.normalized().len_sq() < 0.5 {
             continue;
         }
-        let closest = crate::spatial::closest_pt_on_tri(centroid, a, b, c);
-        if (centroid - closest).len_sq() <= tolerance * tolerance {
+        if (closest_pt_on_tri(centroid, a, b, c) - centroid).len() <= tolerance {
             return centroid;
         }
-        if area_sq > largest_area_sq {
-            largest_area_sq = area_sq;
-            largest = Some((a + b + c) / 3.0);
+        let size = doubled_area.len();
+        if largest.is_none_or(|(best, _)| size > best) {
+            largest = Some((size, (a + b + c) / 3.0));
         }
     }
-    largest.unwrap_or(centroid)
+    largest.map_or(centroid, |(_, p)| p)
 }
 
 /// Compact flat spatial hash grid mapping `(i64, i64, i64)` cells to vertex index slices.
@@ -1450,7 +1454,7 @@ fn estimate_wall_thickness(
     if valid_faces.is_empty() {
         return None;
     }
-    valid_faces.sort_shared_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    valid_faces.sort_by(|&x, &y| face_a[y].total_cmp(&face_a[x]).then(x.cmp(&y)));
 
     let max_rays = if non_degen_count > 20_000 { 64 } else { 128 };
     let mut sample_faces: Vec<usize> = Vec::with_capacity(max_rays);
@@ -1497,7 +1501,7 @@ fn estimate_wall_thickness(
     if distances.is_empty() {
         return None;
     }
-    distances.sort_shared_by(|a, b| a.total_cmp(b));
+    distances.sort_by(f64::total_cmp);
     let quantile = |q: f64| -> f64 {
         let n = distances.len();
         if n == 1 {
@@ -1604,7 +1608,7 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
             }
         })
         .collect();
-    planes.sort_shared_by(|a, b| {
+    planes.sort_by(|a, b| {
         b.area
             .total_cmp(&a.area)
             .then_with(|| a.orientation.cmp(&b.orientation))
@@ -1612,10 +1616,13 @@ pub fn extract_features(mesh: &PolyMesh) -> MeshFeatures {
     });
     planes.truncate(16);
 
+    // Ray queries need sample points on the surface; only faces with more than 3 corners can have
+    // their centroid elsewhere.
+    let surface_tol = (1e-9 * diag).max(1e-12);
     let surface_c: Vec<Vec3> = (0..nf)
         .map(|fi| {
             if face_valid[fi] && mesh.faces[fi].verts.len() > 3 {
-                face_surface_point(mesh, fi, face_c[fi], (diag * 1e-9).max(1e-12))
+                face_surface_point(mesh, fi, face_c[fi], surface_tol)
             } else {
                 face_c[fi]
             }

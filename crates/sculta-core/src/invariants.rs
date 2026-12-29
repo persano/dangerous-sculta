@@ -1,6 +1,5 @@
 //! Automatic post-operation topological & geometric invariant checker.
 
-use crate::sorting::SharedSort as _;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
@@ -1652,12 +1651,11 @@ pub struct LintOptions {
     pub degen_ratio_max: f64,
     /// Scale-relative grazing gap ceiling `0 < clearance < grazing_ratio * pair_diag` (default `3e-4`).
     pub grazing_ratio: f64,
-    /// Absolute `NEAR_GAP` window in model units, overriding `grazing_ratio * pair_diag` when set
-    /// (default `None`). Useful on `mm`/`in` parts where the physical clearance of interest is a
-    /// fixed fraction of a millimetre.
+    /// Absolute near-gap window in model units; replaces `grazing_ratio` when set.
+    #[serde(default)]
     pub contact_tolerance: Option<f64>,
-    /// Emit `DISJOINT` pairs in the contact graph (default `false`: only mating/interfering pairs
-    /// are listed).
+    /// Also list pairs of parts that are apart, with their distance (default `false`).
+    #[serde(default)]
     pub report_disjoint: bool,
     /// Opt-in advisory lint for raw un-beveled single 6-face boxes (default `false` in `--critique`, `true` when requested).
     pub include_raw_box: bool,
@@ -1889,7 +1887,7 @@ pub(crate) fn lint_part(
         });
     }
     let mut dims = inv.size;
-    dims.sort_shared_by(|a, b| a.total_cmp(b));
+    dims.sort_by(f64::total_cmp);
     let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
     if diag > 1e-12 && inv.surface_area > 1e-18 {
         let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;

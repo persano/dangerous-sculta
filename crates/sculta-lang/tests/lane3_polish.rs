@@ -142,21 +142,17 @@ assert a == 512
 assert b == -4
 assert c == 0.25
 label = text3d("Café! 100% (ß/æ/œ)", height=1.0, depth=0.2)
-sm = box(1, 1, 1, at=(0, 20, 0)) | smooth(999)
-dc = sphere(1, at=(0, 30, 0)) | decimate(faces=1)
+dome = sphere(0.7, segs=16, at=(0, 4, 0)) | smooth(250)
+chip = cone(0.6, 0.2, 0.5, segs=9, at=(3, 4, 0)) | decimate(faces=2)
 units("mm")
 "#,
     )
     .expect("eval #760/#761 features");
     assert!(obs.parts["label"].watertight);
-    assert!(obs
-        .warnings
-        .iter()
-        .any(|w| w.contains("smooth: angle=999 clamped to 180")));
-    assert!(obs
-        .warnings
-        .iter()
-        .any(|w| w.contains("decimate: faces=1 clamped to 4")));
+    for text in ["smooth: angle=250 clamped to 180", "decimate: faces=2 clamped to 4"] {
+        let hits = obs.warnings.iter().filter(|w| w.contains(text)).count();
+        assert_eq!(hits, 1, "{text}: {:?}", obs.warnings);
+    }
     assert!(obs
         .warnings
         .iter()

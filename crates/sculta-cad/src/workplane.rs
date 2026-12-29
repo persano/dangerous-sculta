@@ -4,7 +4,7 @@ use sculta_core::analytic::AnalyticSurface;
 use sculta_core::math::Vec3;
 use sculta_core::{PolyMesh, Scene};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 /// A resolved local coordinate frame attached to a planar face patch of a part.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +238,8 @@ fn extract_planar_patches(mesh: &PolyMesh) -> Vec<PlanarPatch> {
 
     // Build edge-adjacency between planar faces so disconnected patches on the same geometric
     // plane (e.g., split by a slot or groove) become separate PlanarPatch components!
-    let mut edge_to_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    // Ordered, because the edge order decides the order in which a patch lists and sums its faces.
+    let mut edge_to_faces: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         if !is_planar[fi] {
             continue;

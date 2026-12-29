@@ -21,10 +21,10 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.82"
-license = "GPL-3.0-or-later"
+license = "MIT"
 repository = "https://github.com/wrong-nebula/sculta"
 
 [workspace.lints.rust]

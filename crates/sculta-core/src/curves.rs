@@ -3,7 +3,6 @@
 //! - 2D polygon extrusion with arbitrary inner holes (mutual-visibility bridge + ear-clipping)
 //! - Variable-scale & twist 3D rail sweep (`make_sweep_advanced`)
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -437,7 +436,7 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_shared_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
 
     let all_holes: Vec<&[(f64, f64)]> = holes.iter().map(|(p, _)| p.as_slice()).collect();
     let mut pending: Vec<usize> = hole_order.iter().map(|h| h.0).collect();
@@ -470,7 +469,8 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
     ear_clip_2d(&stitched_pts, &stitched_idx)
 }
 
-fn seg_dist2_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+/// Distance from `p` to the segment `a`-`b`.
+pub(crate) fn dist_to_segment_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0.0 {
@@ -478,56 +478,62 @@ fn seg_dist2_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     } else {
         0.0
     };
-    let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
-    ex * ex + ey * ey
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
 }
 
-fn segs_touch_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), eps2: f64) -> bool {
-    let (d1, d2) = (cross2d(c, d, a), cross2d(c, d, b));
-    let (d3, d4) = (cross2d(a, b, c), cross2d(a, b, d));
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
-        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
-    {
-        return true;
+/// Shortest distance between segments `a`-`b` and `c`-`d`; zero if they cross.
+fn seg_gap_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    let side = |p, q, r| cross2d(p, q, r) > 0.0;
+    if side(a, b, c) != side(a, b, d) && side(c, d, a) != side(c, d, b) {
+        return 0.0;
     }
-    seg_dist2_2d(a, c, d) <= eps2
-        || seg_dist2_2d(b, c, d) <= eps2
-        || seg_dist2_2d(c, a, b) <= eps2
-        || seg_dist2_2d(d, a, b) <= eps2
+    dist_to_segment_2d(a, c, d)
+        .min(dist_to_segment_2d(b, c, d))
+        .min(dist_to_segment_2d(c, a, b))
+        .min(dist_to_segment_2d(d, a, b))
 }
 
-fn loops_touch_2d(p: &[(f64, f64)], q: &[(f64, f64)], eps2: f64) -> bool {
+/// Whether the outlines of two polygons cross, touch, or come within `tol` of each other.
+fn outlines_touch_2d(p: &[(f64, f64)], q: &[(f64, f64)], tol: f64) -> bool {
+    let apart = |a0: f64, a1: f64, b0: f64, b1: f64| {
+        a0.max(a1) + tol < b0.min(b1) || b0.max(b1) + tol < a0.min(a1)
+    };
     (0..p.len()).any(|i| {
         let (a, b) = (p[i], p[(i + 1) % p.len()]);
-        (0..q.len()).any(|j| segs_touch_2d(a, b, q[j], q[(j + 1) % q.len()], eps2))
+        (0..q.len()).any(|j| {
+            let (c, d) = (q[j], q[(j + 1) % q.len()]);
+            !apart(a.0, b.0, c.0, d.0) && !apart(a.1, b.1, c.1, d.1) && seg_gap_2d(a, b, c, d) <= tol
+        })
     })
 }
 
-/// Holes must lie strictly inside the outline and must not touch or overlap each other (#775).
+/// Reject hole layouts that cannot be extruded into a solid: every hole must lie strictly inside
+/// `outer`, and no two holes may touch, cross or contain one another. Winding does not matter.
+///
+/// Outlines closer than a billionth of the size of `outer` count as touching.
 fn check_holes_disjoint(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> Result<(), String> {
-    if holes.is_empty() {
-        return Ok(());
-    }
-    let (mut lo, mut hi) = (
-        (f64::INFINITY, f64::INFINITY),
-        (f64::NEG_INFINITY, f64::NEG_INFINITY),
-    );
-    for &(x, y) in outer {
-        lo = (lo.0.min(x), lo.1.min(y));
-        hi = (hi.0.max(x), hi.1.max(y));
-    }
-    let eps = 1e-9 * (hi.0 - lo.0).max(hi.1 - lo.1).max(1.0);
-    let eps2 = eps * eps;
-    for (i, h) in holes.iter().enumerate() {
-        if loops_touch_2d(outer, h, eps2) || !pt_in_poly_2d(h[0], outer) {
+    let size = |axis: fn(&(f64, f64)) -> f64| {
+        let lo = outer.iter().map(axis).fold(f64::INFINITY, f64::min);
+        let hi = outer.iter().map(axis).fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    };
+    let tol = 1e-9 * size(|p| p.0).hypot(size(|p| p.1));
+    // Outlines that keep their distance are nested or apart as a whole, so one vertex decides.
+    let inside = |hole: &[(f64, f64)], other: &[(f64, f64)]| {
+        hole.first().is_some_and(|&p| pt_in_poly_2d(p, other))
+    };
+    for (i, hole) in holes.iter().enumerate() {
+        if !inside(hole, outer) || outlines_touch_2d(hole, outer, tol) {
             return Err(format!(
-                "extrude2d hole {i} must lie strictly inside the outline (it touches or crosses it, or lies outside)"
+                "extrude2d: hole {i} must lie strictly inside the outer outline; move it, make it smaller, or subtract it as a separate cut"
             ));
         }
-        for (j, g) in holes.iter().enumerate().take(i) {
-            if loops_touch_2d(g, h, eps2) || pt_in_poly_2d(h[0], g) || pt_in_poly_2d(g[0], h) {
+    }
+    for (j, b) in holes.iter().enumerate() {
+        for (i, a) in holes[..j].iter().enumerate() {
+            if inside(a, b) || inside(b, a) || outlines_touch_2d(a, b, tol) {
                 return Err(format!(
-                    "extrude2d holes {j} and {i} overlap or touch; merge them into one hole"
+                    "extrude2d: holes {i} and {j} overlap or touch; move them apart or merge them into one hole"
                 ));
             }
         }
@@ -618,7 +624,7 @@ pub fn make_extrude_2d_with_holes(
             Some((hi, best_j, p.0))
         })
         .collect();
-    hole_order.sort_shared_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
 
     let mut stitched_pts: Vec<(f64, f64)> = outer.clone();
     let mut stitched_top: Vec<usize> = top_loops[0].clone();
@@ -1260,6 +1266,63 @@ pub fn make_sweep_advanced_ex(
     Ok(m)
 }
 
+/// Check the arguments of a tube and reduce its path to the points that matter at the scale of
+/// `radius`. Fails for a bad radius, fewer than 2 or more than 256 points, and non-finite points.
+///
+/// Runs of coincident points shrink to their first member. A path that comes back to its start loses
+/// the duplicate end point and counts as closed. Returns the remaining points, which can be too few
+/// for a tube, and the closed flag.
+pub(crate) fn tidy_tube_path(points: &[Vec3], radius: f64, closed: bool) -> Result<(Vec<Vec3>, bool), String> {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return Err(format!("tube requires radius > 0 (got {radius})"));
+    }
+    match points.len() {
+        0 | 1 => return Err("tube requires at least 2 path points".into()),
+        2..=256 => {}
+        _ => return Err("tube path exceeds maximum of 256 points".into()),
+    }
+    if let Some(index) = points.iter().position(|p| !p.is_finite()) {
+        return Err(format!("tube: path point {index} is not finite"));
+    }
+
+    let reach_sq = (radius * 1e-6).powi(2);
+    let coincide = |a: Vec3, b: Vec3| (a - b).len_sq() <= reach_sq;
+    let mut path = points.to_vec();
+    path.dedup_by(|next, kept| coincide(*next, *kept));
+    let returns_to_start = matches!(path[..], [first, _, .., last] if coincide(first, last));
+    if returns_to_start {
+        path.pop();
+    }
+    Ok((path, closed || returns_to_start))
+}
+
+/// Cross-section of a tube: `segments` points on a circle about the origin, starting at angle 0.
+pub(crate) fn tube_ring(radius: f64, segments: usize) -> Vec<(f64, f64)> {
+    (0..segments)
+        .map(|j| {
+            let (sin, cos) = (std::f64::consts::TAU * j as f64 / segments as f64).sin_cos();
+            (radius * cos, radius * sin)
+        })
+        .collect()
+}
+
+/// Fewest distinct points that make a tube.
+pub(crate) fn min_tube_points(closed: bool) -> usize {
+    2 + usize::from(closed)
+}
+
+/// [`tidy_tube_path`] for a tapered tube, which also fails when too few points remain.
+fn distinct_tube_path(points: &[Vec3], radius: f64, closed: bool) -> Result<(Vec<Vec3>, bool), String> {
+    let (path, closed) = tidy_tube_path(points, radius, closed)?;
+    if path.len() < min_tube_points(closed) {
+        return Err(format!(
+            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
+            path.len()
+        ));
+    }
+    Ok((path, closed))
+}
+
 /// Tapered / capped 3D circular tube supporting `scale_end` (down to `0`), PCHIP `scales`,
 /// and `flat` / `round` / `round_tip` end caps.
 #[expect(
@@ -1276,47 +1339,12 @@ pub fn make_tube_tapered(
     cap: SweepCap,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if !radius.is_finite() || radius <= 1e-9 {
-        return Err(format!("tube requires radius > 0 (got {radius})"));
-    }
-    if points.len() < 2 {
-        return Err("tube requires at least 2 path points".into());
-    }
-    if points.len() > 256 {
-        return Err("tube path exceeds maximum of 256 points".into());
-    }
-    if let Some(bad) = points.iter().position(|p| !p.is_finite()) {
-        return Err(format!("tube: path point {bad} is not finite"));
-    }
-    let same_tol_sq = (radius * 1e-6).powi(2);
-    let mut cleaned: Vec<Vec3> = Vec::with_capacity(points.len());
-    for &p in points {
-        if cleaned.last().is_none_or(|q| (p - *q).len_sq() > same_tol_sq) {
-            cleaned.push(p);
-        }
-    }
-    let mut closed = closed;
-    if cleaned.len() >= 3 && (cleaned[0] - cleaned[cleaned.len() - 1]).len_sq() <= same_tol_sq {
-        cleaned.pop();
-        closed = true;
-    }
-    if cleaned.len() < 2 || (closed && cleaned.len() < 3) {
-        return Err(format!(
-            "tube: path has only {} distinct point(s) after removing repeats (need 2, or 3 for a closed loop)",
-            cleaned.len()
-        ));
-    }
+    let (path, closed) = distinct_tube_path(points, radius, closed)?;
     let ring_segs = ring_segs.clamp(6, 64);
-    let circle: Vec<(f64, f64)> = (0..ring_segs)
-        .map(|j| {
-            let a = std::f64::consts::TAU * (j as f64) / (ring_segs as f64);
-            let (s, c) = a.sin_cos();
-            (radius * c, radius * s)
-        })
-        .collect();
+    let circle = tube_ring(radius, ring_segs);
     make_sweep_advanced_ex(
         &circle,
-        &cleaned,
+        &path,
         scale_end,
         scales,
         0.0,
@@ -1712,6 +1740,39 @@ mod p25_curves_tests {
     use super::*;
     use crate::invariants::MeshInvariants;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn tapered_tube_path_drops_repeats_and_detects_loops() {
+        let tube = |path: &[Vec3], closed: bool| {
+            make_tube_tapered(path, 0.2, 8, closed, 1.0, None, SweepCap::Flat, 1)
+        };
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.5);
+        let (a, b, c) = (p(0.0, 0.0), p(3.0, 0.0), p(3.0, 4.0));
+        // Repeats are judged against radius * 1e-6 = 2e-7.
+        let (near, apart) = (p(1.5e-7, 0.0), p(-3e-7, 0.0));
+
+        let verts = |m: PolyMesh| m.verts;
+        let bend = verts(tube(&[a, b, c], false).unwrap());
+        assert_eq!(verts(tube(&[a, near, a, b, b, c, c], false).unwrap()), bend);
+        let ring = tube(&[a, b, c], true).unwrap();
+        assert_eq!(MeshInvariants::compute(&ring).genus, 1);
+        assert_eq!(verts(tube(&[a, b, c, near], false).unwrap()), ring.verts);
+
+        // Each step is under the tolerance, but the third point is not close to the last one kept.
+        let creep = [a, near, p(3e-7, 0.0)];
+        assert_eq!(distinct_tube_path(&creep, 0.2, false).unwrap(), (vec![a, creep[2]], false));
+        assert_eq!(
+            distinct_tube_path(&[a, b, c, apart], 0.2, false).unwrap(),
+            (vec![a, b, c, apart], false)
+        );
+
+        for (path, closed, left) in [(vec![b; 4], false, 1), (vec![a, b, b], true, 2), (vec![a, b, near], false, 2)] {
+            let error = tube(&path, closed).unwrap_err();
+            assert!(error.contains(&format!("only {left} distinct point(s)")), "{error}");
+        }
+        let error = tube(&[a, a, p(f64::INFINITY, 0.0), p(f64::NAN, 0.0)], false).unwrap_err();
+        assert!(error.contains("path point 2 is not finite"), "{error}");
+    }
 
     #[test]
     fn sorted_hole_bridge_and_stack_nurbs_preserve_exact_geometry() {

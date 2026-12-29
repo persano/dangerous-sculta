@@ -1,29 +1,41 @@
-//! Ordered edge-loop bridging with explicit twist and neighbor corner UVs/colors (#869).
+//! Joins two closed vertex loops of one mesh with a band of quads.
 
 use crate::boolean::{check_self_intersections, OverlapCheck};
 use crate::invariants::MeshInvariants;
-use crate::mesh::{DirectedFaceIndex, PolyMesh};
-use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use crate::mesh::{DirectedFaceIndex, PolyMesh, SmoothSpan};
+use smallvec::smallvec;
+use std::collections::HashMap;
 
-/// Result of [`bridge_loops`]: bridged watertight mesh and rail edges `[a_i, b_j]` connecting
-/// corresponding vertices of the two loops.
+/// Work budget for the self-intersection check of a bridged mesh. A result that the check cannot
+/// clear within it is refused.
+const OVERLAP_BUDGET: u64 = 40_000_000;
+
+/// Output of [`bridge_loops`].
 #[derive(Debug, Clone)]
 pub struct BridgeResult {
+    /// The closed solid: the surviving input faces in order, then one quad per loop edge.
     pub mesh: PolyMesh,
-    /// Rail edges connecting `loop_a[i]` to `loop_b[(twist - i) mod n]`.
+    /// Joined vertex pairs `[first loop, second loop]`, in the order of the first loop.
     pub rails: Vec<[usize; 2]>,
 }
 
-/// Bridge two equal-sized, disjoint ordered edge loops with explicit `twist`, removing both
-/// facing caps if present and transferring per-corner UVs and colors from the retained neighbors (#869).
+/// Directed edge -> the face that runs along it, and the corner where the edge starts.
+type EdgeOwners = HashMap<(usize, usize), (usize, usize)>;
+
+/// Join `loop_a` and `loop_b` with a band of quads and return the resulting closed solid.
 ///
-/// `loop_a` and `loop_b` are vertex cycles without repeating the starting vertex. Index `i` of
-/// `loop_a` joins index `(twist - i) mod n` of `loop_b`. Retained input faces stay in their
-/// original order, followed by one new quad per loop edge (inheriting material from `loop_a`'s
-/// retained neighbor). Both facing caps must either be present (and removed) or both absent
-/// (already open rims); removing only one cap returns an error. The resulting mesh must close to
-/// a valid solid and pass the bounded self-intersection check.
+/// Each loop lists its vertices once, in the direction of the face that fills it, or would fill
+/// it if the loop is the rim of a hole. Faces that fill the loops are removed. The loops face each
+/// other and so run in opposite senses: entry `i` of `loop_a` joins entry `(twist - i) mod n` of
+/// `loop_b`.
+///
+/// A new quad takes the material of the face next to it on `loop_a`. It takes UVs and colours
+/// from the faces on both its sides when both have them.
+///
+/// # Errors
+/// Fails if the loops are malformed, if only one of them is filled, if the surface around them is
+/// open or wound the wrong way, or if the result is not a valid solid proven free of
+/// self-intersection.
 pub fn bridge_loops(
     mesh: &PolyMesh,
     loop_a: &[usize],
@@ -31,151 +43,168 @@ pub fn bridge_loops(
     twist: usize,
     op_id: u32,
 ) -> Result<BridgeResult, String> {
+    check_loops(mesh, loop_a, loop_b)?;
     let n = loop_a.len();
-    if n < 3 || loop_b.len() != n {
+    let rails: Vec<[usize; 2]> = (0..n)
+        .map(|i| [loop_a[i], loop_b[(twist % n + n - i) % n]])
+        .collect();
+
+    let mut fillings = DirectedFaceIndex::new(mesh.faces.iter().map(|f| f.verts.as_slice()));
+    let caps = match (fillings.take(loop_a), fillings.take(loop_b)) {
+        (Some((a, _)), Some((b, _))) => Some([a, b]),
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err("bridge: the first loop is filled by a face but the second is not".into())
+        }
+        (None, Some(_)) => {
+            return Err("bridge: the second loop is filled by a face but the first is not".into())
+        }
+    };
+    let survives = |fi: usize| caps.is_none_or(|c| !c.contains(&fi));
+    let owners = edge_owners(mesh, survives)?;
+
+    let mut out = mesh.clone();
+    out.clear_certs();
+    out.faces.clear();
+    // The input face whose smoothing policy each output face follows.
+    let mut policy_from = Vec::with_capacity(mesh.faces.len() + n);
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        if survives(fi) {
+            out.faces.push(face.clone());
+            policy_from.push(fi);
+        }
+    }
+
+    for i in 0..n {
+        let ([a0, b0], [a1, b1]) = (rails[i], rails[(i + 1) % n]);
+        let (fa, ca) = facing_owner(&owners, a0, a1)?;
+        let (fb, cb) = facing_owner(&owners, b1, b0)?;
+        let quad = out.add_face(smallvec![a0, a1, b1, b0], op_id, Some("bridge"));
+        let (side_a, side_b) = (&mesh.faces[fa], &mesh.faces[fb]);
+        // Each neighbour runs along the shared edge the other way: `fa` from a1 to a0, `fb` from
+        // b0 to b1.
+        let (ca_end, cb_end) = ((ca + 1) % side_a.verts.len(), (cb + 1) % side_b.verts.len());
+        let new_face = &mut out.faces[quad];
+        new_face.mat_id = side_a.mat_id;
+        if !side_a.uvs.is_empty() && !side_b.uvs.is_empty() {
+            let (ua, ub) = (&side_a.uvs, &side_b.uvs);
+            new_face.uvs = vec![ua[ca_end], ua[ca], ub[cb_end], ub[cb]];
+        }
+        if !side_a.colors.is_empty() && !side_b.colors.is_empty() {
+            let (pa, pb) = (&side_a.colors, &side_b.colors);
+            new_face.colors = vec![pa[ca_end], pa[ca], pb[cb_end], pb[cb]];
+        }
+        policy_from.push(fa);
+    }
+    if !mesh.smooth_spans().is_empty() {
+        out.set_smooth_spans(spans_from(mesh, &policy_from));
+    }
+
+    if !MeshInvariants::compute(&out).is_valid_solid() {
+        return Err("bridge: the result is not a closed, valid solid".into());
+    }
+    match check_self_intersections(&out, OVERLAP_BUDGET) {
+        OverlapCheck::Clear => Ok(BridgeResult { mesh: out, rails }),
+        OverlapCheck::Overlap => {
+            Err("bridge: the band would pass through the solid or itself; try another twist".into())
+        }
+        OverlapCheck::Unverified => {
+            Err("bridge: the mesh is too complex to prove free of self-intersection".into())
+        }
+    }
+}
+
+/// Validate the loops, and the corner data of every face.
+fn check_loops(mesh: &PolyMesh, loop_a: &[usize], loop_b: &[usize]) -> Result<(), String> {
+    if loop_a.len() != loop_b.len() {
         return Err(format!(
-            "bridge_loops: loops must have equal length >= 3 (got {} and {})",
+            "bridge: the loops have {} and {} vertices; they must have the same number",
             loop_a.len(),
             loop_b.len()
         ));
     }
-    let nv = mesh.verts.len();
-    let mut seen: HashSet<usize> = HashSet::with_capacity(n * 2);
-    for &v in loop_a.iter().chain(loop_b.iter()) {
-        if v >= nv {
-            return Err(format!(
-                "bridge_loops: vertex index {v} out of range (verts={nv})"
-            ));
-        }
-        if !seen.insert(v) {
-            return Err(format!(
-                "bridge_loops: loops must be simple and disjoint (repeated vertex {v})"
-            ));
+    if loop_a.len() < 3 {
+        return Err("bridge: a loop needs at least 3 vertices".into());
+    }
+    let mut on_loop = vec![false; mesh.verts.len()];
+    for &v in loop_a.iter().chain(loop_b) {
+        match on_loop.get_mut(v) {
+            None => return Err(format!("bridge: vertex {v} does not exist")),
+            Some(true) => return Err(format!("bridge: vertex {v} occurs twice in the loops")),
+            Some(seen) => *seen = true,
         }
     }
     for (fi, f) in mesh.faces.iter().enumerate() {
-        if !f.uvs.is_empty() && f.uvs.len() != f.verts.len() {
-            return Err(format!("bridge_loops: incomplete UV array on face {fi}"));
+        let n = f.verts.len();
+        if f.verts.iter().any(|&v| v >= mesh.verts.len()) {
+            return Err(format!(
+                "bridge: face {fi} uses a vertex that does not exist"
+            ));
         }
-        if !f.colors.is_empty() && f.colors.len() != f.verts.len() {
-            return Err(format!("bridge_loops: incomplete color array on face {fi}"));
+        let complete = |len: usize| len == 0 || len == n;
+        if !complete(f.uvs.len()) || !complete(f.colors.len()) {
+            return Err(format!(
+                "bridge: face {fi} has UVs or colours on only some corners"
+            ));
         }
     }
+    Ok(())
+}
 
-    // Check whether both facing caps are present in `mesh` (or both absent).
-    let mut face_index =
-        DirectedFaceIndex::new(mesh.faces.iter().map(|f| f.verts.as_slice()));
-    let cap_a = face_index.take(loop_a).map(|(fi, _)| fi);
-    let cap_b = face_index.take(loop_b).map(|(fi, _)| fi);
-    if cap_a.is_some() != cap_b.is_some() {
-        return Err(
-            "bridge_loops: only one facing cap is present (both caps must be present or both open)"
-                .into(),
-        );
-    }
-
-    // Build half-edge lookup over retained faces (excluding the two removed caps, if present).
-    let mut retained_he: HashMap<(usize, usize), (usize, usize, usize)> = HashMap::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if Some(fi) == cap_a || Some(fi) == cap_b {
-            continue;
-        }
-        let m = f.verts.len();
-        for ci in 0..m {
-            let u = f.verts[ci];
-            let v = f.verts[(ci + 1) % m];
-            let next_ci = (ci + 1) % m;
-            if retained_he.insert((u, v), (fi, ci, next_ci)).is_some() {
+/// Map every directed edge of the surviving faces to its only user.
+fn edge_owners(mesh: &PolyMesh, survives: impl Fn(usize) -> bool) -> Result<EdgeOwners, String> {
+    let mut owners = HashMap::new();
+    for (fi, f) in mesh
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(fi, _)| survives(*fi))
+    {
+        for (corner, &from) in f.verts.iter().enumerate() {
+            let to = f.verts[(corner + 1) % f.verts.len()];
+            if let Some((other, _)) = owners.insert((from, to), (fi, corner)) {
                 return Err(format!(
-                    "bridge_loops: duplicate retained half-edge ({u}, {v})"
+                    "bridge: faces {other} and {fi} both run from vertex {from} to {to}"
                 ));
             }
         }
     }
+    Ok(owners)
+}
 
-    // Compute rails: index i joins (twist - i) mod n.
-    let twist_mod = twist % n;
-    let mut rails = Vec::with_capacity(n);
-    for (i, &a) in loop_a.iter().enumerate() {
-        let j = (twist_mod + n - i) % n;
-        rails.push([a, loop_b[j]]);
-    }
-
-    let mut out = PolyMesh::new();
-    out.verts = mesh.verts.clone();
-    out.materials = mesh.materials.clone();
-    out.smooth_angle_deg = mesh.smooth_angle_deg;
-    out.weighted_normals = mesh.weighted_normals;
-    out.surfaces = mesh.surfaces.clone();
-
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if Some(fi) == cap_a || Some(fi) == cap_b {
-            continue;
-        }
-        out.faces.push(f.clone());
-    }
-
-    for i in 0..n {
-        let inx = (i + 1) % n;
-        let a0 = rails[i][0];
-        let a1 = rails[inx][0];
-        let b0 = rails[i][1];
-        let b1 = rails[inx][1];
-
-        // Wall quad is [a0, a1, b1, b0].
-        // Retained neighbor on side A must carry opposite half-edge (a1 -> a0).
-        // Retained neighbor on side B must carry opposite half-edge (b0 -> b1).
-        let &(fa, ca_1, ca_0) = retained_he.get(&(a1, a0)).ok_or_else(|| {
-            format!("bridge_loops: missing retained neighbor across side-A edge ({a1}, {a0})")
-        })?;
-        let &(fb, cb_0, cb_1) = retained_he.get(&(b0, b1)).ok_or_else(|| {
-            format!("bridge_loops: missing retained neighbor across side-B edge ({b0}, {b1})")
-        })?;
-        // Neither half-edge (a0, a1) nor (b1, b0) may already be occupied by a retained face.
-        if retained_he.contains_key(&(a0, a1)) || retained_he.contains_key(&(b1, b0)) {
-            return Err("bridge_loops: bridge edge already occupied by retained face".into());
-        }
-
-        let face_a = &mesh.faces[fa];
-        let face_b = &mesh.faces[fb];
-        let wall_fi = out.add_face(SmallVec::from_slice(&[a0, a1, b1, b0]), op_id, Some("bridge"));
-        out.faces[wall_fi].mat_id = face_a.mat_id;
-        if !face_a.uvs.is_empty() && !face_b.uvs.is_empty() {
-            out.faces[wall_fi].uvs = vec![
-                face_a.uvs[ca_0],
-                face_a.uvs[ca_1],
-                face_b.uvs[cb_1],
-                face_b.uvs[cb_0],
-            ];
-        }
-        if !face_a.colors.is_empty() && !face_b.colors.is_empty() {
-            out.faces[wall_fi].colors = vec![
-                face_a.colors[ca_0],
-                face_a.colors[ca_1],
-                face_b.colors[cb_1],
-                face_b.colors[cb_0],
-            ];
-        }
-    }
-
-    let inv = MeshInvariants::compute(&out);
-    if !inv.is_valid_solid() {
+/// The surviving face that a new quad running `from -> to` will share this edge with.
+fn facing_owner(owners: &EdgeOwners, from: usize, to: usize) -> Result<(usize, usize), String> {
+    if owners.contains_key(&(from, to)) {
         return Err(format!(
-            "bridge_loops: result is not a valid closed solid (WT={}, B={}, NM={}, vol={:.4})",
-            inv.watertight, inv.boundary_edges, inv.non_manifold_edges, inv.signed_volume
+            "bridge: a face already runs from vertex {from} to {to}; is the loop reversed?"
         ));
     }
-    match check_self_intersections(&out, 200_000) {
-        OverlapCheck::Clear => {}
-        OverlapCheck::Overlap => {
-            return Err("bridge_loops: bridged solid self-intersects".into());
-        }
-        OverlapCheck::Unverified => {
-            return Err(
-                "bridge_loops: bounded self-intersection check exceeded verification budget".into(),
-            );
+    owners
+        .get(&(to, from))
+        .copied()
+        .ok_or_else(|| format!("bridge: no face borders the loop edge from vertex {from} to {to}"))
+}
+
+/// Smoothing spans that give output face `i` the policy of input face `policy_from[i]`.
+fn spans_from(mesh: &PolyMesh, policy_from: &[usize]) -> Vec<SmoothSpan> {
+    let mut spans: Vec<SmoothSpan> = Vec::new();
+    for (i, &source) in policy_from.iter().enumerate() {
+        let (smooth_angle_deg, weighted_normals) = mesh.face_smooth_policy(source);
+        match spans.last_mut() {
+            Some(s)
+                if SmoothSpan::same_policy(
+                    (s.smooth_angle_deg, s.weighted_normals),
+                    (smooth_angle_deg, weighted_normals),
+                ) =>
+            {
+                s.face_end = i + 1;
+            }
+            _ => spans.push(SmoothSpan {
+                face_end: i + 1,
+                smooth_angle_deg,
+                weighted_normals,
+            }),
         }
     }
-
-    Ok(BridgeResult { mesh: out, rails })
+    spans
 }

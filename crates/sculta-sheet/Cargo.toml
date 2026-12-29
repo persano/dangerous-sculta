@@ -2,7 +2,7 @@
 name = "sculta-sheet"
 version = "0.1.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
+license = "MIT"
 repository.workspace = true
 description = "Opt-in pure-Rust sheet metal bend math, layered R12 DXF flat-pattern unfold, and analytic folded solid builder for Sculta"
 

@@ -65,8 +65,8 @@ fn test_issue_822_ellipsoid_capsule_and_smooth_spans() {
 egg = ellipsoid(1.5, 1.0, 2.0, segs=24, rings=12)
 pill = capsule(0.5, 2.0, segs=24, axis=x)
 ball = capsule(0.6, 0.0, segs=24)
-a_wall = box(0.4, 0.4, 0.8, at=(-2, 0, 0)) | flat()
-z_orb = sphere(0.4, segs=18, rings=12, at=(2, 0, 0)) | smooth(80)
+curb = extrude2d([(0, 0), (3, 0), (2.5, 0.6), (0.5, 0.6)], 0, 1, plane="xz", at=(0, 5, 0)) | flat()
+bulb = cone(0.9, 0.3, 1.6, segs=28, at=(0, -5, 0)) | smooth(40)
 "#;
     let mut scene = Scene::new();
     scene.strict_manifold = true;

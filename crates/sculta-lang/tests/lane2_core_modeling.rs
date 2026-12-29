@@ -38,21 +38,20 @@ cloud_hull = hull([(0, 0, 0), (2, 0, 0), (0, 2, 0), (0, 0, 2), (0.5, 0.5, 0.5)])
 #[test]
 fn test_issue_340_revolve_spline_and_bspline_profiles() {
     let script = r#"
-units("mm")
-bottle = revolve(spline([
-  (38, 180), (37, 200), (33, 220), (26, 238), (16, 252), (14.5, 262), (14.5, 278), (16, 284), (16, 290)
-], segs=6), segs=48)
-b2 = revolve(bspline([(38, 180, 0), (33, 220, 0), (16, 252, 0), (16, 290, 0)], segs=24), segs=32)
+carafe = revolve(spline([(15, 0), (21, 8), (24, 19), (19, 31), (10, 39), (6, 44), (6, 52), (8, 57)], segs=4), segs=96)
+finial = revolve(bspline([(12, 0, 0), (26, 8, 0), (10, 24, 0), (18, 34, 0), (7, 40, 0)], segs=20), segs=48)
 b3 = revolve(bezier([(20, 0), (30, 20), (12, 50)], segs=16), segs=32)
 "#;
     let mut scene = Scene::new();
     scene.strict_manifold = true;
     let obs = eval_script_typed(&mut scene, Dialect::Pipe, script).expect("revolve spline script");
     assert!(obs.ok);
-    for name in ["bottle", "b2", "b3"] {
+    // Lower bounds: the carafe holds a cylinder of radius 15 up to z = 30, and the finial, whose curve
+    // stays within its control points, one of radius 7 and height 40.
+    for (name, least) in [("carafe", 21_000.0), ("finial", 6_100.0), ("b3", 1000.0)] {
         let inv = MeshInvariants::compute(scene.get_part(name).unwrap());
         assert!(inv.is_valid_solid(), "{name} must be watertight: {inv:?}");
-        assert!(inv.volume > 1000.0, "{name} vol={}", inv.volume);
+        assert!(inv.volume > least, "{name} vol={}", inv.volume);
     }
 }
 
@@ -111,14 +110,17 @@ p_ell = extrude2d(ellipse(2, 1, segs=32), 0, 1)
     }
 }
 
-/// Regression for #759: weighted `nurbs_surface()` quarter-cylinder panel & periodic wrapped sleeve.
+/// Regression for #759: weighted `nurbs_surface()` panel over a 120 degree arc & periodic wrapped sleeve.
 #[test]
 fn test_issue_759_weighted_nurbs_surface() {
     let script = r#"
-panel = nurbs_surface([
-  [(1,0,0), (1,1,0), (0,1,0)],
-  [(1,0,2), (1,1,2), (0,1,2)]
-], degree_u=2, degree_v=1, weights=[[1, sqrt(0.5), 1], [1, sqrt(0.5), 1]], tol=0.005, thickness=0.04)
+# An arc of radius 3 from 30 to 150 degrees, 5 long. The middle weight is cos(120 / 2) = 0.5, and the
+# middle control point is at 3 / cos(60) = 6.
+cx = 3 * cos(rad(30))
+vault = nurbs_surface([
+  [(cx, 0, 1.5), (0, 0, 6), (-cx, 0, 1.5)],
+  [(cx, 5, 1.5), (0, 5, 6), (-cx, 5, 1.5)]
+], weights=[[1, 0.5, 1], [1, 0.5, 1]], degree_u=2, degree_v=1, tol=0.01, thickness=0.12)
 
 sleeve = nurbs_surface([
   [(1,0,0), (0,1,0), (-1,0,0), (0,-1,0)],
@@ -130,9 +132,15 @@ sleeve = nurbs_surface([
     scene.strict_manifold = true;
     let obs = eval_script_typed(&mut scene, Dialect::Pipe, script).expect("nurbs_surface script");
     assert!(obs.ok);
-    let inv_p = MeshInvariants::compute(scene.get_part("panel").unwrap());
+    let vault = scene.get_part("vault").unwrap();
+    let inv_p = MeshInvariants::compute(vault);
     let inv_s = MeshInvariants::compute(scene.get_part("sleeve").unwrap());
-    assert!(inv_p.is_valid_solid(), "panel must be watertight: {inv_p:?}");
+    assert!(inv_p.is_valid_solid(), "vault must be watertight: {inv_p:?}");
+    // Without the weights the middle of the arc would rise to 3.75 instead of 3.
+    for v in &vault.verts {
+        let r = v.x.hypot(v.z);
+        assert!((r - 3.0).abs() < 0.12 + 0.01, "{v:?} is {r} from the axis");
+    }
     assert!(inv_s.is_valid_solid(), "sleeve must be watertight: {inv_s:?}");
     assert_eq!(inv_s.genus, 1, "wrapped sleeve must be genus 1");
 }

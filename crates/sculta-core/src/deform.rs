@@ -3,10 +3,9 @@
 //! - Non-linear deformers: `deform_simple` (bend, twist, taper), `deform_curve`, `deform_lattice`
 //!   with automatic edge pre-subdivision so coarse primitives deform smoothly!
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::SurfaceRef;
 use crate::math::Vec3;
-use crate::mesh::{edge_key, PolyMesh};
+use crate::mesh::{axis_slot, edge_key, has_extent, PolyMesh};
 use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 
@@ -1226,7 +1225,7 @@ pub fn deform_shear(
     Ok(out)
 }
 
-/// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`, `shear`) matching Blender's SimpleDeform math.
+/// Global non-linear deformations (`bend`, `twist`, `taper`, `shear`) along one axis, after Barr (SIGGRAPH 1984).
 pub fn deform_simple(
     mesh: &PolyMesh,
     mode: &str,
@@ -1421,7 +1420,7 @@ pub fn deform_curve_subdivs(
                 }
             }
         }
-        ps.sort_shared_by(f64::total_cmp);
+        ps.sort_by(f64::total_cmp);
         let dedup_tol = 1e-7 * span0;
         let mut deduped: Vec<f64> = Vec::with_capacity(ps.len());
         for q in ps {
@@ -1569,68 +1568,77 @@ fn taper_point_about(p: Vec3, origin: Vec3, axis: char, scale: f64) -> Vec3 {
     }
 }
 
-/// Sample full-range tapered vertex positions about the local origin (`0, 0, 0`) in original
-/// vertex order without mutating topology (#894).
+/// Vertex positions after a linear taper along `axis`, without cutting or changing the mesh.
 ///
-/// Follows Blender `MOD_simpledeform.cc` (`simpleDeform_taper`, GPL-2.0-or-later): transverse
-/// coordinates scale linearly with `scale = 1.0 + factor * (coord / span)` so unit scale occurs
-/// at axial coordinate zero. Rejects invalid axes, non-finite factors, zero axial span, and any
-/// vertex whose transverse scale becomes non-positive (`<= 0`).
+/// The cross-section at coordinate `s` on the axis is scaled by `1 + factor * s / L`, with `L`
+/// the mesh's extent there. The scale is about the axis through the local origin, so it is 1 at
+/// `s = 0`, not at the mesh centre; the coordinate on the axis itself is returned unchanged.
+///
+/// Fails for a bad axis, a non-finite factor or vertex, an empty mesh, no extent on the axis, and
+/// a taper that would shrink any vertex's cross-section to nothing or turn it inside out.
 pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
-    check_axis(axis)?;
+    let slot = axis_slot(axis)
+        .ok_or_else(|| format!("taper_positions: axis must be x, y or z (got '{axis}')"))?;
+    let fail = |problem: String| Err(format!("taper_positions: {problem}"));
     if !factor.is_finite() {
-        return Err("taper_positions: factor must be finite".into());
+        return fail("factor must be finite".into());
     }
     if mesh.verts.is_empty() {
-        return Err("taper_positions: empty mesh".into());
+        return fail("empty mesh".into());
     }
     let bb = mesh.aabb();
-    let sz = bb.size();
-    let span = match axis {
-        'x' | 'X' => sz.x,
-        'y' | 'Y' => sz.y,
-        _ => sz.z,
-    };
-    if !span.is_finite() || span <= 1e-12 {
-        return Err(format!(
-            "taper_positions: mesh has zero extent along axis '{axis}'"
-        ));
+    let [lo, hi] = [bb.min, bb.max].map(|corner| corner.to_array()[slot]);
+    if !has_extent(lo, hi) {
+        return fail(format!("the mesh has no extent along {axis}"));
     }
-    let mut out = Vec::with_capacity(mesh.verts.len());
-    for &p in &mesh.verts {
-        let coord = match axis {
-            'x' | 'X' => p.x,
-            'y' | 'Y' => p.y,
-            _ => p.z,
-        };
-        let scale = 1.0 + factor * (coord / span);
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(format!(
-                "taper_positions: factor {factor} reverses or collapses section (scale={scale})"
-            ));
-        }
-        out.push(taper_point_about(p, Vec3::ZERO, axis, scale));
+
+    let slope = factor / (hi - lo);
+    let scales: Vec<f64> = mesh.verts.iter().map(|p| 1.0 + slope * p.to_array()[slot]).collect();
+    let scaled_verts = || mesh.verts.iter().copied().zip(scales.iter().copied());
+    let unusable = |(p, scale): (Vec3, f64)| !p.is_finite() || !scale.is_finite() || scale <= 0.0;
+    if let Some(v) = scaled_verts().position(unusable) {
+        return fail(format!("vertex {v} would be scaled by {}", scales[v]));
     }
-    Ok(out)
+    Ok(scaled_verts()
+        .map(|(p, scale)| taper_point_about(p, Vec3::ZERO, axis, scale))
+        .collect())
 }
 
-/// Propagation axes for [`wave_heights`] (#893).
+/// Direction in which the pulse of [`wave_heights`] travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaveMotion {
-    /// Planar wave travelling along X (`|p.x - origin.x|`).
+    /// Straight fronts moving both ways along X.
     X,
-    /// Planar wave travelling along Y (`|p.y - origin.y|`).
+    /// Straight fronts moving both ways along Y.
     Y,
-    /// Circular/radial wave expanding from `origin` in the XY plane.
+    /// Circular fronts in the XY plane.
     XY,
 }
 
-/// Sample signed single-precision truncated-Gaussian wave heights at `points` without modifying
-/// mesh topology (#893).
+impl WaveMotion {
+    /// How far a front has travelled when it reaches the point at `offset` from the origin.
+    fn distance(self, offset: Vec3) -> f64 {
+        match self {
+            Self::X => offset.x.abs(),
+            Self::Y => offset.y.abs(),
+            Self::XY => offset.x.hypot(offset.y),
+        }
+    }
+}
+
+/// Height at each of `points` of a bump that has travelled `offset` from `origin`, or of an
+/// endless train of such bumps with `repeat`.
 ///
-/// Uses the truncated Gaussian pulse from Blender `MOD_wave.cc` (`waveModifier_do`,
-/// GPL-2.0-or-later) with narrowness `1.5`, shifted by `offset` and zeroed at `|d| >= width`.
-/// When `repeat` is `true`, distances wrap symmetrically with period `2 * width`.
+/// With `u` the distance from the origin along `motion` minus `offset`, the height is
+/// `height * (exp(-(k u)^2) - exp(-(k width)^2))` for `|u| < width` and exactly 0 from there on,
+/// so the bump meets the flat surface without a step. `height` may be negative. With `repeat`,
+/// `u` is first brought into one period of twice the width, centred on zero.
+///
+/// `k` is fixed at 1.5 per model unit. The shape therefore depends on the size of the model, and
+/// the crest is `height * (1 - exp(-(1.5 * width)^2))`, below `height` and much below it for a
+/// narrow bump.
+///
+/// Fails for a width that is not positive and for non-finite input or results.
 pub fn wave_heights(
     points: &[Vec3],
     motion: WaveMotion,
@@ -1640,47 +1648,46 @@ pub fn wave_heights(
     height: f64,
     repeat: bool,
 ) -> Result<Vec<f32>, String> {
-    if !origin.is_finite() || !offset.is_finite() || !width.is_finite() || !height.is_finite() {
-        return Err("wave_heights: parameters must be finite".into());
+    const STEEPNESS: f64 = 1.5;
+    if !origin.is_finite() || !offset.is_finite() || !height.is_finite() {
+        return Err("wave_heights: origin, offset and height must be finite".into());
     }
-    let w = width as f32;
-    if w <= 0.0 {
-        return Err("wave_heights: width must be positive".into());
+    if !width.is_finite() || width <= 0.0 {
+        return Err(format!("wave_heights: width must be finite and positive (got {width})"));
     }
-    const NARROWNESS: f32 = 1.5;
-    let nw = NARROWNESS * w;
-    let edge_val = (-(nw * nw)).exp();
-    let h = height as f32;
-    let off = offset as f32;
-    let period = 2.0 * w;
-
-    let mut out = Vec::with_capacity(points.len());
-    for &p in points {
-        if !p.is_finite() {
-            return Err("wave_heights: input point is non-finite".into());
-        }
-        let dx = (p.x - origin.x) as f32;
-        let dy = (p.y - origin.y) as f32;
-        let dist = match motion {
-            WaveMotion::X => dx.abs(),
-            WaveMotion::Y => dy.abs(),
-            WaveMotion::XY => dx.hypot(dy),
-        };
-        let mut x = dist - off;
-        if repeat {
-            // Wrap symmetrically into [-w, w] with period 2*w.
-            let m = (x + w).rem_euclid(period) - w;
-            x = m;
-        }
-        if x.abs() >= w {
-            out.push(0.0);
-        } else {
-            let nx = NARROWNESS * x;
-            let pulse = (-(nx * nx)).exp() - edge_val;
-            out.push(h * pulse);
-        }
-    }
-    Ok(out)
+    let period = 2.0 * width;
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let mut u = motion.distance(p - origin) - offset;
+            if !p.is_finite() || !u.is_finite() {
+                return Err(format!("wave_heights: point {i} is not finite or too far away"));
+            }
+            if repeat {
+                // The remainder and the shift by one period are both exact in floating point, so
+                // equal phases give equal heights in every period.
+                u %= period;
+                if u.abs() > width {
+                    u -= period.copysign(u);
+                }
+            }
+            let u = u.abs();
+            if u >= width {
+                return Ok(0.0);
+            }
+            // The difference of the two exponentials with the first factored out. Unlike the plain
+            // difference it does not cancel for narrow pulses or near the edge.
+            let crest = (-(STEEPNESS * u).powi(2)).exp();
+            let drop = (-(STEEPNESS * (width - u)) * (STEEPNESS * (width + u))).exp_m1();
+            let value = (-height * crest * drop) as f32;
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(format!("wave_heights: the height at point {i} is out of range"))
+            }
+        })
+        .collect()
 }
 
 #[inline]

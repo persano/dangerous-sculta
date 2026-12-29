@@ -1,57 +1,105 @@
-//! A scene with the operation cache must end up exactly like one without it.
-
-use sculta_core::Scene;
+//! A scene that remembers finished operations must be indistinguishable from one that does not.
+use sculta_core::{LintOptions, Scene};
 use sculta_lang::{eval_script, Dialect};
 
-fn state(scene: &mut Scene) -> String {
-    let mut out = String::new();
-    for name in scene.part_names() {
-        // Every mesh field, including the operation id and lineage of each face.
-        let part = scene.get_part(&name).map(|m| format!("{m:?}"));
-        out += &format!("{name}: {part:?}\n");
+/// The same scripts, run side by side without and with a cache.
+struct Pair {
+    plain: Scene,
+    cached: Scene,
+}
+
+impl Pair {
+    fn new(budget: usize) -> Self {
+        let plain = Scene::new();
+        let mut cached = Scene::new();
+        cached.enable_op_cache(budget);
+        Self { plain, cached }
     }
-    out += &format!("{:?}", scene.lint(Default::default()));
-    out += &format!("{:?}{:?}", scene.take_notes(), scene.take_warnings());
+
+    fn eval(&mut self, script: &str) {
+        let run = |scene: &mut Scene| {
+            eval_script(scene, Dialect::Pipe, script).map(|obs| {
+                // The text holds the notes. It starts with the elapsed time, in brackets.
+                let text = obs.text.split_once(']').map(|(_, rest)| rest.to_string());
+                (obs.parts.len(), obs.diff, obs.warnings, text)
+            })
+        };
+        let (want, got) = (run(&mut self.plain), run(&mut self.cached));
+        assert_eq!(format!("{want:?}"), format!("{got:?}"), "outcome of:\n{script}");
+        self.same_state(script);
+    }
+
+    fn same_state(&self, after: &str) {
+        let (want, got) = (state(&self.plain), state(&self.cached));
+        // Comparing first keeps a failure from printing two whole meshes.
+        assert!(want == got, "the scenes differ after:\n{after}");
+    }
+}
+
+/// Everything a later operation or an export could see.
+fn state(scene: &Scene) -> String {
+    let mut out: String = scene
+        .part_names()
+        .iter()
+        .map(|name| format!("{name}: {:?}\n", scene.get_part(name).expect("listed part")))
+        .collect();
+    out += &format!("{:?}", scene.lint(LintOptions::default()));
     out
 }
 
-const PLATE: &str = "\
-p = box(40, 30, 4) | bevel(vertical, 2, segs=3)
-p = p | cut(cyl(1.5, 10), at=[(-14 + 7*i, 8, 0) for i in range(5)])
-p = p | cut(cyl(1, 10), at=[(-14 + 7*i, -8, 0) for i in range(5)])
-q = sphere(3, segs=16) | smooth_add(cyl(1, 8), 0.5) | move(0, 0, 20)
-r = icosphere(3, subdiv=3) | decimate(0.5) | unwrap(angle=45) | move(0, 0, 3)
-s = p | extrude(top, 1) | bevel(seam, 0.1)
-";
+fn workshop(hole: f64, knob: &str) -> String {
+    format!(
+        "plate = box(12, 6, 1) | bevel(vertical, 0.4, segs=2) \
+           | cut(cyl({hole}, 3), at=[(2*i-4, 1.5, 0) for i in range(5)]) \
+           | cut(cyl({hole}, 3), at=[(2*i-4, -1.5, 0) for i in range(5)])\n\
+         {knob} = sphere(1) | smooth_add(cyl(0.5, 2), 0.3) | move(0, 0, 6)\n\
+         rock = icosphere(1.5, 3) | decimate(0.5) | unwrap() | move(12, 0, 0)\n\
+         lid = plate | extrude(top, 0.5) | bevel(seam, 0.05) | move(0, 12, 0)"
+    )
+}
 
 #[test]
-fn repeated_and_edited_scripts_match_an_uncached_scene() {
-    let mut plain = Scene::new();
-    let mut cached = Scene::new();
-    cached.enable_op_cache(64 << 20);
-    let edited = PLATE.replace("cyl(1, 10)", "cyl(1.2, 10)");
-    let renamed = PLATE.replace("q = ", "ball = ");
-    for (i, src) in [PLATE, PLATE, &edited, PLATE, &renamed, "p = p | cut(box(4, 4, 9))", PLATE]
-        .into_iter()
-        .enumerate()
-    {
-        let a = eval_script(&mut plain, Dialect::Pipe, src).map(|o| (o.parts.len(), o.diff));
-        let b = eval_script(&mut cached, Dialect::Pipe, src).map(|o| (o.parts.len(), o.diff));
-        assert_eq!(format!("{a:?}"), format!("{b:?}"), "observation of run {i}");
-        assert!(state(&mut plain) == state(&mut cached), "scene after run {i}");
+fn repeats_and_edits_match_an_uncached_scene() {
+    let mut pair = Pair::new(64 << 20);
+    let original = workshop(0.3, "knob");
+    for script in [
+        &*original,
+        &original,
+        &workshop(0.35, "knob"),
+        &original,
+        &workshop(0.3, "handle"),
+        "plate = plate | cut(box(1, 1, 3))",
+        &original,
+    ] {
+        pair.eval(script);
     }
 }
 
 #[test]
-fn a_full_cache_evicts_and_stays_correct() {
-    let mut plain = Scene::new();
-    let mut cached = Scene::new();
-    cached.enable_op_cache(300_000);
+fn a_cache_that_keeps_running_full_changes_nothing() {
+    let mut pair = Pair::new(300_000);
     for r in [3, 4, 3, 5, 3, 4] {
-        let src = format!("a = sphere({r}, segs=24) | cut(box(2, 2, 20))\nb = a | cut(cyl(1, 20, axis=x))");
-        for scene in [&mut plain, &mut cached] {
-            eval_script(scene, Dialect::Pipe, &src).expect("valid script");
-        }
-        assert!(state(&mut plain) == state(&mut cached), "radius {r}");
+        pair.eval(&format!(
+            "ball = sphere({r}) | cut(box(2, 2, 20))\nring = ball | cut(cyl(1.5, 20, axis=x))"
+        ));
+    }
+}
+
+#[test]
+fn undo_notes_errors_and_lambdas_match_too() {
+    let mut pair = Pair::new(64 << 20);
+    let noted = "skin = icosphere(1, 2) | unwrap()\nfixed = box(1, 1, 1, at=(5, 0, 0)) | repair()";
+    pair.eval(noted);
+    for scene in [&mut pair.plain, &mut pair.cached] {
+        scene.undo().expect("undo");
+    }
+    pair.same_state("undo");
+    pair.eval(noted);
+    // The report of a repair names its part, so another name is another operation.
+    pair.eval("other = box(1, 1, 1, at=(5, 0, 0)) | repair()");
+    for _ in 0..2 {
+        pair.eval("bad = box(2, 2, 1) | inset(top, 5)");
+        pair.eval("wide = box(2, 2, 1) | cut(cyl(0.4, 3), at=[(0.5, 0.5, 0), (-0.5, -0.5, 0)])");
+        pair.eval("wide = box(2, 2, 1) | cut(at=[(0.5, 0.5, 0), (-0.5, -0.5, 0)], cyl(0.4, 3))");
     }
 }

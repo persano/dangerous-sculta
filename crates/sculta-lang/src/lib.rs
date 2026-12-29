@@ -121,8 +121,8 @@ pub fn eval_script_with_unit_typed(
     src: &str,
     unit: Option<sculta_core::Unit>,
 ) -> Result<Observation, LangError> {
-    // Ignore a single UTF-8 BOM at the start of either dialect.
-    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    // Editors on some systems save UTF-8 with a byte order mark. Only one, only at the start.
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     match eval_script_core(scene, dialect, src, unit) {
         Err(LangError::Message(msg)) if dialect == Dialect::Pipe => {
             // The failed transaction already rolled `scene` back to its pre-eval state.
@@ -169,7 +169,7 @@ fn eval_script_core(
         sc.take_notes();
         sc.take_warnings();
         sc.subsurf_seam_warnings.clear();
-        let (_, events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
+        let ((), events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
             Dialect::Pipe => pipeline::eval_pipe_inner(sc, src),
             Dialect::Compact => compact::eval_compact_inner(sc, src).map_err(|e| {
                 if is_invariant_violation_err(&e) {
@@ -211,7 +211,7 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/sculta_pipe.gbnf
 pub const SPEC_PIPE: &str = r#"Sculta-Pipe (Z-up, watertight, default m; scalars persist; # comment, // floor-div):
 name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; a if c else b; [e for i in range(n) if c], [e for i in xs], [e for (x,z) in pairs]; mesh lists union; [..]+[..]; add/cut/union([..]); len/sum; math +-*/ // % < <= > >= == != and or not sqrt sin cos tan asin acos atan atan2 abs pi; "+" joins str+num; last exports, pass --scene/scene=true for all).
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
-box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
+box(sx,sy,sz) cyl(r,h,segs=32,axis=z) cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) ellipsoid(rx,ry,rz) capsule(r,h) torus(R,r,segs=32,rings=) pipe(r_out,r_in,h)
 revolve([(r,z),...],segs=32) extrude2d([(x,y),...],d0,d1,holes=,plane="xy"|"xz"|"yz") loft([(z,[(x,y),...]),...],t=0) sheet([[(x,y,z),...],...],t=0.02,closed=false) gear(z,m=,h=,bore=)
 arc_tube(center=,rx=,rz=,start=-90,end=90,r=) tube([(x,y,z),...],r=) thread(r0,r1,pitch,turns) text3d("T",height=,depth=)
 Ops (| or op(m,...); add/cut take at=):
@@ -362,7 +362,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
 }
 
 /// Concise reference and EBNF for Sculta-DSL (compact positional notation).
-pub const SPEC_COMPACT: &str = r#"Sculta-DSL (Z-up, default meters, watertight 3D line DSL; last modified part exports):
+pub const SPEC_COMPACT: &str = r#"Sculta-DSL, one statement per line, Z-up, default meters.
 # starts a comment.
 EBNF:
   stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx
@@ -373,7 +373,7 @@ EBNF:
   mod  := 'bev' ID vertical|top_rim|bottom_rim|outer_rim|sharp|all w [segs]
         | 'shl' ID t [open|closed] | 'ext' ID top|bottom|sides d | 'ins' ID top|bottom a [d]
         | 'subdiv' ID n | 'mov'|'rot'|'scl' ID a b c | 'z0' ID z | 'mir' ID x|y|z
-  tx   := 'ckpt' ID | 'rb' ID | 'undo' | 'units' m|cm|mm|um|in|ft
+  tx   := 'del' ID | ('ckpt'|'rb') TAG | 'undo' | 'units' m|cm|mm|um|in|ft
 Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. Open `rev` profiles close to r=0. Repeat the first r,z pair for a ring. `arc` is XZ ellipse (deg)."#;
 
 #[cfg(test)]
@@ -428,49 +428,56 @@ mod tests {
         assert!(obs.text.contains("WARN:"));
     }
 
+    /// The fresh strict scene and first observation of a script.
+    fn run_strict(dialect: Dialect, src: &str) -> (Scene, Observation) {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let obs = eval_script(&mut s, dialect, src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        (s, obs)
+    }
+
     #[test]
-    fn test_units_statement_sets_scene_unit_and_exports() {
-        for (dialect, script) in [
-            (Dialect::Pipe, "units(\"mm\")\ncase = box(100, 50, 20)"),
-            (Dialect::Pipe, "case = box(100, 50, 20)\nunits(unit=\"MM\")"),
-            (Dialect::Compact, "units mm\nnew case box 100 50 20"),
+    fn units_statement_reaches_scene_text_and_exports() {
+        let has = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+        for (dialect, src) in [
+            (Dialect::Pipe, "units(\"mm\")\np = box(10, 20, 30)"),
+            (Dialect::Pipe, "p = box(10, 20, 30)\nunits(unit=\"MM\")"),
+            (Dialect::Compact, "units mm\nnew p box 10 20 30"),
         ] {
-            let mut s = Scene::new();
-            s.strict_manifold = true;
-            let obs = eval_script(&mut s, dialect, script).unwrap();
-            assert_eq!(s.unit, sculta_core::Unit::Millimeter, "script: {script}");
-            assert!(obs.text.contains("unit=mm"), "obs={}", obs.text);
-            let mesh = s.merged_mesh(None).unwrap();
-            let step = String::from_utf8(s.export_mesh_bytes(&mesh, "step").unwrap()).unwrap();
-            assert!(step.contains("SI_UNIT(.MILLI.,.METRE.)"));
-            let zip = s.export_mesh_bytes(&mesh, "3mf").unwrap();
-            assert!(String::from_utf8_lossy(&zip).contains("<model unit=\"millimeter\""));
+            let (s, obs) = run_strict(dialect, src);
+            assert_eq!(s.unit, sculta_core::Unit::Millimeter, "{src}");
+            assert!(obs.text.contains("unit=mm"), "{src}: {}", obs.text);
+            let mesh = s.get_part("p").unwrap();
+            assert!(has(&s.export_mesh_bytes(mesh, "step").unwrap(), ".MILLI."), "{src}");
+            assert!(
+                has(&s.export_mesh_bytes(mesh, "3mf").unwrap(), "unit=\"millimeter\""),
+                "{src}"
+            );
         }
     }
 
     #[test]
-    fn test_units_default_and_errors_roll_back() {
-        let mut s = Scene::new();
-        let obs = eval_script(&mut s, Dialect::Pipe, "p = box(1, 1, 1)").unwrap();
+    fn units_default_to_metres_and_failures_keep_them() {
+        let (mut s, obs) = run_strict(Dialect::Pipe, "p = box(1, 1, 1)");
         assert_eq!(s.unit, sculta_core::Unit::Meter);
         assert!(
             !obs.text.contains("unit="),
             "default metre scenes omit the unit= suffix"
         );
 
-        let err = eval_script(&mut s, Dialect::Pipe, "units(\"parsec\")").unwrap_err();
-        assert!(err.contains("unknown unit 'parsec'"), "err={err}");
-        assert!(eval_script(&mut s, Dialect::Pipe, "units()").is_err());
-        assert!(eval_script(&mut s, Dialect::Compact, "units").is_err());
-
-        // A later failure in the same script undoes the unit change too.
-        assert!(eval_script(
-            &mut s,
-            Dialect::Pipe,
-            "units(\"in\")\nq = box(1, 1, nope=2)"
-        )
-        .is_err());
-        assert_eq!(s.unit, sculta_core::Unit::Meter);
+        for (dialect, src, expected) in [
+            (Dialect::Pipe, "units(\"parsec\")", "unknown unit 'parsec'"),
+            (Dialect::Pipe, "units()", "missing unit name"),
+            (Dialect::Compact, "units", "units requires NAME"),
+            // The unit is already set when the second line fails.
+            (Dialect::Pipe, "units(\"in\")\nq = box(1, 1, nope=2)", "'nope'"),
+        ] {
+            let Err(problem) = eval_script(&mut s, dialect, src) else {
+                panic!("{src}: must fail");
+            };
+            assert!(problem.contains(expected), "{src}: {problem}");
+            assert_eq!(s.unit, sculta_core::Unit::Meter, "{src}: the unit is restored");
+        }
     }
 
     #[test]

@@ -875,20 +875,25 @@ fn test_low_poly_torus_revolve_pipe() {
 }
 
 #[test]
-fn test_torus_rejects_minor_radius_not_below_major() {
-    // r >= R makes a horn (r == R) or spindle (r > R) torus: the tube passes
-    // through the axis, so the surface pinches at the center or self-intersects.
-    // Both are rejected up front with a message that names the radii.
-    for script in ["ring = torus(1, 1)", "ring = torus(1, 2)", "ring = torus(R=0.5, r=0.75)"] {
+fn torus_tube_must_be_thinner_than_its_ring() {
+    for (call, fits) in [
+        ("torus(1,1)", false),
+        ("torus(1,2)", false),
+        ("torus(R=0.5,r=0.75)", false),
+        ("torus(1,0.99)", true),
+    ] {
         let mut s = Scene::new();
         s.strict_manifold = true;
-        let err = eval_script(&mut s, Dialect::Pipe, script).expect_err(script);
-        assert!(err.contains("minor radius") && err.contains("less than the major radius"), "{script}: {err}");
-        assert!(s.get_part("ring").is_err(), "{script}");
+        match eval_script(&mut s, Dialect::Pipe, &format!("t = {call}")) {
+            Ok(_) => assert!(fits, "{call} was accepted"),
+            Err(e) => {
+                assert!(!fits, "{call} -> {e}");
+                assert!(e.contains("minor radius"), "{call} -> {e}");
+                assert!(e.contains("less than the major radius"), "{call} -> {e}");
+                assert!(s.part_names().is_empty(), "{call}");
+            }
+        }
     }
-    // A thin-but-valid ring still builds.
-    let (s, _) = eval_strict("ring = torus(1, 0.99)");
-    assert!(s.get_part("ring").is_ok());
 }
 
 #[test]

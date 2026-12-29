@@ -1,122 +1,99 @@
 use sculta_cad::step_import::import_step_bytes;
 use sculta_core::invariants::MeshInvariants;
 
-/// #855: exact `sphere_cap.step` from the issue (sphere R=5 cut at z=2) must import as a
-/// watertight spherical cap (z in 2..5, volume ~113.097 mm^3), NOT a full untrimmed sphere.
+/// #855: a spherical face bounded by one circle and a seam must import as the cap it encloses, not
+/// as the whole ball. The sphere (R = 6.5, centre (3, -2, 1)) is cut 2.5 above its centre, so the
+/// cap spans z = 3.5..7.5 and its rim has the radius sqrt(6.5^2 - 2.5^2) = 6.
 #[test]
 fn issue_855_trimmed_sphere_cap_imports_watertight() {
+    // Geometry first, product data last. The seam climbs a meridian from the rim to the pole.
+    // Latitude of the rim: asin(2.5 / 6.5) = 0.394791119699762.
     let sphere_cap_step = r#"ISO-10303-21;
 HEADER;
-FILE_DESCRIPTION(('Open CASCADE Model'),'2;1');
-FILE_NAME('Open CASCADE Shape Model','2026-12-22T15:04:45',('Author'),(
-    'Open CASCADE'),'Open CASCADE STEP processor 8.0','Open CASCADE 8.0'
-  ,'Unknown');
+FILE_DESCRIPTION(('spherical cap closed by a disc'),'2;1');
+FILE_NAME('cap.stp','2026-12-28T00:00:00',('sculta tests'),(''),'','','');
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
 ENDSEC;
 DATA;
-#1 = APPLICATION_PROTOCOL_DEFINITION('international standard',
-  'automotive_design',2000,#2);
-#2 = APPLICATION_CONTEXT(
-  'core data for automotive mechanical design processes');
-#3 = SHAPE_DEFINITION_REPRESENTATION(#4,#10);
-#4 = PRODUCT_DEFINITION_SHAPE('','',#5);
-#5 = PRODUCT_DEFINITION('design','',#6,#9);
-#6 = PRODUCT_DEFINITION_FORMATION('','',#7);
-#7 = PRODUCT('Open CASCADE STEP translator 8.0 1',
-  'Open CASCADE STEP translator 8.0 1','',(#8));
-#8 = PRODUCT_CONTEXT('',#2,'mechanical');
-#9 = PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');
-#10 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#11,#15),#83);
-#11 = AXIS2_PLACEMENT_3D('',#12,#13,#14);
-#12 = CARTESIAN_POINT('',(0.,0.,0.));
-#13 = DIRECTION('',(0.,0.,1.));
-#14 = DIRECTION('',(1.,0.,-0.));
-#15 = MANIFOLD_SOLID_BREP('',#16);
-#16 = CLOSED_SHELL('',(#17,#79));
-#17 = ADVANCED_FACE('',(#18),#33,.T.);
-#18 = FACE_BOUND('',#19,.T.);
-#19 = EDGE_LOOP('',(#20,#51,#52));
-#20 = ORIENTED_EDGE('',*,*,#21,.T.);
-#21 = EDGE_CURVE('',#22,#24,#26,.T.);
-#22 = VERTEX_POINT('',#23);
-#23 = CARTESIAN_POINT('',(4.582575694956,-1.122407331336E-15,2.));
-#24 = VERTEX_POINT('',#25);
-#25 = CARTESIAN_POINT('',(3.061616997868E-16,-7.498798913309E-32,5.));
-#26 = SEAM_CURVE('',#27,(#32,#44),.PCURVE_S1.);
-#27 = CIRCLE('',#28,5.);
-#28 = AXIS2_PLACEMENT_3D('',#29,#30,#31);
-#29 = CARTESIAN_POINT('',(0.,0.,0.));
-#30 = DIRECTION('',(-2.449293598295E-16,-1.,0.));
-#31 = DIRECTION('',(1.,-2.449293598295E-16,0.));
-#32 = PCURVE('',#33,#38);
-#33 = SPHERICAL_SURFACE('',#34,5.);
-#34 = AXIS2_PLACEMENT_3D('',#35,#36,#37);
-#35 = CARTESIAN_POINT('',(0.,0.,0.));
-#36 = DIRECTION('',(0.,0.,1.));
-#37 = DIRECTION('',(1.,0.,0.));
-#38 = DEFINITIONAL_REPRESENTATION('',(#39),#43);
-#39 = LINE('',#40,#41);
-#40 = CARTESIAN_POINT('',(6.28318530718,-6.28318530718));
-#41 = VECTOR('',#42,1.);
-#42 = DIRECTION('',(0.,1.));
-#43 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)
-PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''
-  ) );
-#44 = PCURVE('',#33,#45);
-#45 = DEFINITIONAL_REPRESENTATION('',(#46),#50);
-#46 = LINE('',#47,#48);
-#47 = CARTESIAN_POINT('',(0.,-6.28318530718));
-#48 = VECTOR('',#49,1.);
-#49 = DIRECTION('',(0.,1.));
-#50 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)
-PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''
-  ) );
-#51 = ORIENTED_EDGE('',*,*,#21,.F.);
-#52 = ORIENTED_EDGE('',*,*,#53,.T.);
-#53 = EDGE_CURVE('',#22,#22,#54,.T.);
-#54 = SURFACE_CURVE('',#55,(#60,#67),.PCURVE_S1.);
-#55 = CIRCLE('',#56,4.582575694956);
-#56 = AXIS2_PLACEMENT_3D('',#57,#58,#59);
-#57 = CARTESIAN_POINT('',(0.,0.,2.));
-#58 = DIRECTION('',(0.,0.,1.));
-#59 = DIRECTION('',(1.,0.,-0.));
-#60 = PCURVE('',#33,#61);
-#61 = DEFINITIONAL_REPRESENTATION('',(#62),#66);
-#62 = LINE('',#63,#64);
-#63 = CARTESIAN_POINT('',(0.,0.411516846067));
-#64 = VECTOR('',#65,1.);
-#65 = DIRECTION('',(1.,0.));
-#66 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)
-PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''
-  ) );
-#67 = PCURVE('',#68,#73);
-#68 = PLANE('',#69);
-#69 = AXIS2_PLACEMENT_3D('',#70,#71,#72);
-#70 = CARTESIAN_POINT('',(-10.,-10.,2.));
-#71 = DIRECTION('',(0.,0.,1.));
-#72 = DIRECTION('',(1.,0.,-0.));
-#73 = DEFINITIONAL_REPRESENTATION('',(#74),#78);
-#74 = CIRCLE('',#75,4.582575694956);
-#75 = AXIS2_PLACEMENT_2D('',#76,#77);
-#76 = CARTESIAN_POINT('',(10.,10.));
-#77 = DIRECTION('',(1.,0.));
-#78 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2)
-PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE',''
-  ) );
-#79 = ADVANCED_FACE('',(#80),#68,.F.);
-#80 = FACE_BOUND('',#81,.F.);
-#81 = EDGE_LOOP('',(#82));
-#82 = ORIENTED_EDGE('',*,*,#53,.T.);
-#83 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3)
-GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#87)) GLOBAL_UNIT_ASSIGNED_CONTEXT(
-(#84,#85,#86)) REPRESENTATION_CONTEXT('Context #1',
-  '3D Context with UNIT and UNCERTAINTY') );
-#84 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
-#85 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
-#86 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
-#87 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#84,
-  'distance_accuracy_value','confusion accuracy');
-#88 = PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#7));
+/* directions, axis placements and the two surfaces */
+#101 = DIRECTION('',(0.,0.,1.));
+#102 = DIRECTION('',(1.,0.,0.));
+#103 = DIRECTION('',(-0.,-1.,0.));
+#104 = CARTESIAN_POINT('',(3.,-2.,1.));
+#105 = CARTESIAN_POINT('',(3.,-2.,3.5));
+#106 = AXIS2_PLACEMENT_3D('',#104,#101,#102);
+#107 = AXIS2_PLACEMENT_3D('',#105,#101,#102);
+#108 = AXIS2_PLACEMENT_3D('',#104,#103,#102);
+#110 = SPHERICAL_SURFACE('',#106,6.5);
+#111 = PLANE('',#107);
+/* vertices: one on the rim, one at the pole */
+#120 = CARTESIAN_POINT('',(9.,-2.0000000000000004,3.5));
+#121 = CARTESIAN_POINT('',(3.0000000000000004,-2.,7.5));
+#122 = VERTEX_POINT('',#120);
+#123 = VERTEX_POINT('',#121);
+/* parameter space */
+#130 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('uv','') );
+#131 = DIRECTION('',(0.,1.));
+#132 = DIRECTION('',(1.,0.));
+#133 = VECTOR('',#131,1.);
+#134 = VECTOR('',#132,1.);
+#135 = CARTESIAN_POINT('',(0.,0.));
+#136 = CARTESIAN_POINT('',(6.283185307179586,0.));
+#137 = CARTESIAN_POINT('',(0.,0.394791119699762));
+/* rim: closed circle of radius 6, counter-clockwise from above */
+#140 = CIRCLE('',#107,6.);
+#141 = LINE('',#137,#134);
+#142 = DEFINITIONAL_REPRESENTATION('',(#141),#130);
+#143 = PCURVE('',#110,#142);
+#144 = AXIS2_PLACEMENT_2D('',#135,#132);
+#145 = CIRCLE('',#144,6.);
+#146 = DEFINITIONAL_REPRESENTATION('',(#145),#130);
+#147 = PCURVE('',#111,#146);
+#148 = SURFACE_CURVE('',#140,(#143,#147),.PCURVE_S1.);
+#149 = EDGE_CURVE('',#122,#122,#148,.T.);
+/* seam: great circle in the plane y = -2, at longitudes 0 and 2 pi */
+#150 = CIRCLE('',#108,6.5);
+#151 = LINE('',#135,#133);
+#152 = DEFINITIONAL_REPRESENTATION('',(#151),#130);
+#153 = PCURVE('',#110,#152);
+#154 = LINE('',#136,#133);
+#155 = DEFINITIONAL_REPRESENTATION('',(#154),#130);
+#156 = PCURVE('',#110,#155);
+#157 = SEAM_CURVE('',#150,(#153,#156),.PCURVE_S1.);
+#158 = EDGE_CURVE('',#122,#123,#157,.T.);
+/* spherical face: seam up, seam down, once around the rim */
+#160 = ORIENTED_EDGE('',*,*,#158,.T.);
+#161 = ORIENTED_EDGE('',*,*,#158,.F.);
+#162 = ORIENTED_EDGE('',*,*,#149,.T.);
+#163 = EDGE_LOOP('',(#160,#161,#162));
+#164 = FACE_BOUND('',#163,.T.);
+#165 = ADVANCED_FACE('',(#164),#110,.T.);
+/* disc: its plane points up, the solid lies above it */
+#170 = ORIENTED_EDGE('',*,*,#149,.F.);
+#171 = EDGE_LOOP('',(#170));
+#172 = FACE_BOUND('',#171,.T.);
+#173 = ADVANCED_FACE('',(#172),#111,.F.);
+#180 = CLOSED_SHELL('',(#165,#173));
+#181 = MANIFOLD_SOLID_BREP('',#180);
+/* units, uncertainty and product structure */
+#200 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#201 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#202 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+#203 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#200,'distance_accuracy_value','');
+#204 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#203)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#200,#201,#202)) REPRESENTATION_CONTEXT('space','3D') );
+#210 = CARTESIAN_POINT('',(0.,0.,0.));
+#211 = AXIS2_PLACEMENT_3D('',#210,#101,#102);
+#212 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#211,#181),#204);
+#220 = APPLICATION_CONTEXT('automotive design');
+#221 = APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#220);
+#222 = PRODUCT_CONTEXT('',#220,'mechanical');
+#223 = PRODUCT('cap','cap','',(#222));
+#224 = PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#223));
+#225 = PRODUCT_DEFINITION_FORMATION('','',#223);
+#226 = PRODUCT_DEFINITION_CONTEXT('part definition',#220,'design');
+#227 = PRODUCT_DEFINITION('design','',#225,#226);
+#228 = PRODUCT_DEFINITION_SHAPE('','',#227);
+#229 = SHAPE_DEFINITION_REPRESENTATION(#228,#212);
 ENDSEC;
 END-ISO-10303-21;
 "#;
@@ -129,20 +106,23 @@ END-ISO-10303-21;
     );
     assert!(imported.skipped_faces.is_empty());
     assert!(imported.open_parts.is_empty());
+    assert_eq!(imported.summary.total_surfaces.get("Sphere"), Some(&1));
+    assert_eq!(imported.summary.total_surfaces.get("Plane"), Some(&1));
     let name = imported.scene.part_names().into_iter().next().unwrap();
     let mesh = imported.scene.get_part(&name).unwrap();
     let inv = MeshInvariants::compute(mesh);
     assert!(inv.is_valid_solid(), "invalid solid: {inv:?}");
     assert!(
-        (inv.bbox_min[2] - 2.0).abs() < 1e-4 && (inv.bbox_max[2] - 5.0).abs() < 1e-3,
-        "expected z in [2, 5], got [{}, {}]",
+        (inv.bbox_min[2] - 3.5).abs() < 1e-4 && (inv.bbox_max[2] - 7.5).abs() < 1e-3,
+        "expected z in [3.5, 7.5], got [{}, {}]",
         inv.bbox_min[2],
         inv.bbox_max[2]
     );
-    // Exact spherical cap volume = pi * 3^2 * (15 - 3) / 3 = 36*pi = 113.097 mm^3
+    // Cap volume pi h^2 (3R - h) / 3 with h = 4: 259.7 mm^3, against 1150.3 mm^3 for the ball.
+    let cap_volume = std::f64::consts::PI * 16.0 * (3.0 * 6.5 - 4.0) / 3.0;
     assert!(
-        (inv.signed_volume - 113.097).abs() < 4.0,
-        "expected volume ~113.097 mm^3, got {}",
+        (inv.signed_volume - cap_volume).abs() < 0.035 * cap_volume,
+        "expected volume ~{cap_volume:.3} mm^3, got {}",
         inv.signed_volume
     );
 }

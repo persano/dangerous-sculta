@@ -147,7 +147,7 @@ export interface LoadScultaOptions {
 export interface SessionEvalOptions {
   /** Modeling notation: `"pipe"` (default) or `"compact"`. */
   dialect?: ScultaDialect;
-  /** Roll back on strict manifold/invariant checks or known Boolean perturbation (default `true`). */
+  /** Refuse invalid solids and results that needed a shifted Boolean tool (default `true`). */
   strict?: boolean;
   /** Model unit (`m|cm|mm|um|in|ft`; defaults to current scene unit / `"m"`). */
   unit?: ScultaUnit | string;
@@ -159,7 +159,7 @@ export interface EvalOptions extends SessionEvalOptions {
 }
 
 export interface ExportOptions extends EvalOptions {
-  /** Named part to export (defaults to the last assigned part). Cannot be combined with scene: true. */
+  /** Named part to export (default: the last one assigned). Cannot be combined with `scene: true`. */
   part?: string;
   /** Export all named scene parts. Omit `part` when this is true. */
   scene?: boolean;
@@ -217,9 +217,9 @@ export class ScultaSession {
     view?: ScultaView | string;
     scene?: boolean;
     markRendered?: boolean;
-    /** Write RGBA pixels on a transparent background. Defaults to false. */
+    /** Write RGBA pixels on a transparent background. Defaults to `false`. */
     transparent?: boolean;
-    /** Draw view names and quad dividers. Defaults to true. */
+    /** Draw view names and the dividers between views. Defaults to `true`. */
     labels?: boolean;
     /** Diagnostic render mode (`shaded|section|wire|scale`). Defaults to `"shaded"`. */
     mode?: "shaded" | "section" | "wire" | "scale" | string;

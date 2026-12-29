@@ -4,7 +4,6 @@
 //! Zero external crates; populates `Face::uvs` directly for non-overlapping `[0, 1]^2`
 //! game-engine / baking-ready `TEXCOORD_0` export in glTF 2.0.
 
-use crate::sorting::SharedSort as _;
 use crate::analytic::{ortho_ref_dir, AnalyticSurface};
 use crate::math::Vec3;
 use crate::mesh::{edge_key, EdgeAdjacency, PolyMesh};
@@ -13,7 +12,6 @@ use crate::uv_policy::{
     UV_SPLIT_FEATURE_DIM,
 };
 use serde::Serialize;
-use smallvec::SmallVec;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
@@ -53,17 +51,19 @@ impl UvMeshPrep {
             face_a.push(a);
         }
         let adj = mesh.build_adjacency();
-        let mut face_nbrs: Vec<Vec<usize>> = vec![Vec::new(); nf];
-        for inc in adj.edge_faces.values() {
-            if inc.len() == 2 {
-                let (a, b) = (inc[0], inc[1]);
-                face_nbrs[a].push(b);
-                face_nbrs[b].push(a);
-            }
-        }
-        for nbrs in &mut face_nbrs {
-            nbrs.sort_unstable();
-            nbrs.dedup();
+        // The adjacency map has no defined order, so sort the links before spreading them over
+        // the faces. Every face then lists its neighbours once, in ascending order.
+        let mut links: Vec<(usize, usize)> = adj
+            .edge_faces
+            .values()
+            .filter(|inc| inc.len() == 2)
+            .flat_map(|inc| [(inc[0], inc[1]), (inc[1], inc[0])])
+            .collect();
+        links.sort_unstable();
+        links.dedup();
+        let mut face_nbrs = vec![Vec::new(); nf];
+        for (face, neighbour) in links {
+            face_nbrs[face].push(neighbour);
         }
         Self {
             face_n,
@@ -87,7 +87,7 @@ struct Chart {
     /// Bounding box width/height in normalized texel-density units
     w: f64,
     h: f64,
-    /// Number of non-degenerate 3D triangles that inverted or collapsed in UV space
+    /// Triangles with 3D area whose UV image is inverted or collapsed
     bad_tris: usize,
     /// Whether this chart comes from exact analytic isometric unrolling (`Cylinder`/`Cone`/`Torus`)
     analytic_iso: bool,
@@ -137,7 +137,7 @@ fn segment_charts(
 
     // Seed flood-fill from largest-area faces first so major surfaces claim coherent charts
     let mut seed_order: Vec<usize> = (0..nf).filter(|&fi| !is_claimed(fi)).collect();
-    seed_order.sort_shared_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then_with(|| a.cmp(&b)));
+    seed_order.sort_by(|&a, &b| face_a[b].total_cmp(&face_a[a]).then(a.cmp(&b)));
 
     let mut face_chart = vec![usize::MAX; nf];
     let mut raw_charts: Vec<Vec<usize>> = Vec::new();
@@ -162,7 +162,8 @@ fn segment_charts(
                 if is_claimed(nb) || face_chart[nb] != usize::MAX {
                     continue;
                 }
-                // Attach collinear/micro-sliver stitch faces directly to their neighboring chart
+                // A face without a usable normal cannot be tested for smoothness. It rides along with
+                // the first chart that touches it, and the flood does not pass through it.
                 if face_n[nb].len_sq() <= 1e-18 {
                     face_chart[nb] = cid;
                     chart.push(nb);
@@ -181,7 +182,7 @@ fn segment_charts(
         raw_charts.push(chart);
         chart_avg_n.push(avg_n);
     }
-    // Any isolated degenerate faces not adjacent to a valid face get their own fallback chart
+    // Whatever no flood reached (isolated degenerate faces) becomes a chart of its own.
     for (start, slot) in face_chart.iter_mut().enumerate() {
         if !is_claimed(start) && *slot == usize::MAX {
             let cid = raw_charts.len();
@@ -264,6 +265,8 @@ fn segment_charts(
         }
     }
 
+    // A closed shell has no outline to flatten, so halve it until every part has a border.
+
     let mut out = Vec::with_capacity(raw_charts.len() * 2);
     let mut work: VecDeque<(Vec<usize>, usize)> = raw_charts
         .into_iter()
@@ -320,35 +323,42 @@ fn count_bad_uv_tris_cached(
     uvs: &[[f64; 2]],
     area_3d: f64,
 ) -> (usize, f64) {
-    let mut uv_area_abs = 0.0f64;
-    for &[a, b, c] in tris {
-        uv_area_abs += 0.5
-            * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-            .abs();
-    }
-    let scale_sq = if uv_area_abs > 1e-18 && area_3d > 1e-18 {
-        area_3d / uv_area_abs
-    } else {
-        1.0
-    };
-    let mut bad = 0usize;
-    for (&[a, b, c], &a3) in tris.iter().zip(tri_area3) {
-        let sa = 0.5
-            * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-            * scale_sq;
-        if a3 <= 1e-12 {
-            if !sa.is_finite() || sa < -1e-12 {
-                bad += 1;
+    let total_uv: f64 = tris.iter().map(|&t| signed_uv_area(uvs, t).abs()).sum();
+    // Areas are compared as shares of the chart, so neither the UV scale nor the model scale matters.
+    let share = |part: f64, whole: f64| if whole > 0.0 { part / whole } else { 0.0 };
+    let bad = tris
+        .iter()
+        .zip(tri_area3)
+        .filter(|&(&t, &a3)| {
+            let uv_share = share(signed_uv_area(uvs, t), total_uv);
+            let area_share = share(a3, area_3d);
+            if !uv_share.is_finite() {
+                true
+            } else if area_share > SLIVER_SHARE {
+                uv_share <= area_share * COLLAPSE_RATIO
+            } else {
+                uv_share < -SLIVER_SHARE
             }
-            continue;
-        }
-        if !sa.is_finite() || sa <= 1e-6 * a3 {
-            bad += 1;
-        }
-    }
-    (bad, uv_area_abs)
+        })
+        .count();
+    (bad, total_uv)
+}
+
+/// A chart counts as flat when all its face normals are this close to the mean one.
+const FLAT_COS: f64 = 0.999_99;
+/// Bounds on the conjugate gradient solver: iterations, and residual relative to the first one.
+const MAX_CG_ITERS: usize = 2000;
+const CG_REL_TOL: f64 = 1e-20;
+
+/// Triangles below this share of the chart's surface are slivers: only a real inversion counts.
+const SLIVER_SHARE: f64 = 1e-10;
+/// A triangle shrunk below this fraction of the chart's mean UV density counts as collapsed.
+const COLLAPSE_RATIO: f64 = 1e-4;
+
+#[inline]
+fn signed_uv_area(uvs: &[[f64; 2]], [a, b, c]: [usize; 3]) -> f64 {
+    let (o, p, q) = (uvs[a], uvs[b], uvs[c]);
+    0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]))
 }
 
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
@@ -365,9 +375,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
             let a = prep.face_a[fi];
             area_3d += a;
             let fnm = prep.face_n[fi];
-            if fnm.len_sq() > 1e-18 {
-                avg_n += fnm * a.max(1e-12);
-            }
+            avg_n += fnm * a;
             let fverts = &mesh.faces[fi].verts;
             let mut lv = Vec::with_capacity(fverts.len());
             for &gvi in fverts {
@@ -390,9 +398,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
             let a = prep.face_a[fi];
             area_3d += a;
             let fnm = prep.face_n[fi];
-            if fnm.len_sq() > 1e-18 {
-                avg_n += fnm * a.max(1e-12);
-            }
+            avg_n += fnm * a;
             let fverts = &mesh.faces[fi].verts;
             let mut lv = Vec::with_capacity(fverts.len());
             for &gvi in fverts {
@@ -408,17 +414,26 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
     }
 
     let n_verts = local_to_global.len();
-    let n_dir = if avg_n.len_sq() > 1e-18 { avg_n.normalized() } else { Vec3::Z };
+    // The mean normal of a closed or wrapped chart can cancel out; any face normal will do then.
+    let n_dir = if avg_n.len() > 1e-6 * area_3d {
+        avg_n.normalized()
+    } else {
+        faces
+            .iter()
+            .map(|&fi| prep.face_n[fi])
+            .find(|n| n.len_sq() > 1e-18)
+            .unwrap_or(Vec3::Z)
+    };
 
     // Build orthonormal tangent basis (t1, t2) orthogonal to avg_n
     let up = if n_dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
     let t1 = up.cross(n_dir).normalized();
     let t2 = n_dir.cross(t1).normalized();
 
-    // Check if chart is nearly planar (all non-degenerate face normals within ~1 deg of avg_n)
     let is_planar = faces.iter().all(|&fi| {
         let fnm = prep.face_n[fi];
-        fnm.len_sq() <= 1e-18 || fnm.dot(n_dir) > 0.99985
+        // The normal of a sliver is mostly rounding noise, so it says nothing about flatness.
+        fnm.len_sq() <= 1e-18 || prep.face_a[fi] <= 1e-9 * area_3d || fnm.dot(n_dir) >= FLAT_COS
     });
     let planar_uvs: Vec<[f64; 2]> = local_to_global
         .iter()
@@ -436,15 +451,13 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
         let fv = &mesh.faces[fi].verts;
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
             tris.push([lv[ca], lv[cb], lv[cc]]);
-            let va = mesh.verts[fv[ca]];
-            let vb = mesh.verts[fv[cb]];
-            let vc = mesh.verts[fv[cc]];
+            let (va, vb, vc) = (mesh.verts[fv[ca]], mesh.verts[fv[cb]], mesh.verts[fv[cc]]);
             tri_area3.push(0.5 * (vb - va).cross(vc - va).len());
         }
     }
 
     let (planar_bad, _) = count_bad_uv_tris_cached(&tris, &tri_area3, &planar_uvs, area_3d);
-    let mut uvs = planar_uvs;
+    let mut uvs = planar_uvs.clone();
     let mut best_bad = planar_bad;
 
     if !is_planar && n_verts >= 4 {
@@ -552,36 +565,22 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
             }
         }
         let nf_dof = free_verts.len() * 2;
-        if nf_dof > 0 && best_d2 > 1e-18 {
-            // Pin at well-conditioned canonical coordinates (0, 0) and (d3, 0)
-            let d3 = best_d2.sqrt();
-            let p0_uv = [0.0f64, 0.0f64];
-            let p1_uv = [d3, 0.0f64];
+        // Two pinned vertices remove the similarity freedom of the conformal energy. Keep their
+        // flat positions when those are well apart, else lay them out at their 3D distance.
+        let pin_gap = best_d2.max(0.0).sqrt();
+        let p0_uv = planar_uvs[pin0];
+        let flat = planar_uvs[pin1];
+        let flat_gap = (flat[0] - p0_uv[0]).hypot(flat[1] - p0_uv[1]);
+        let p1_uv = if flat_gap > 0.25 * pin_gap { flat } else { [p0_uv[0] + pin_gap, p0_uv[1]] };
+        if nf_dof > 0 && pin_gap > 0.0 && pin_gap.is_finite() {
             let mut pin_vals = vec![[0.0f64; 2]; n_verts];
             pin_vals[pin0] = p0_uv;
             pin_vals[pin1] = p1_uv;
 
-            // Similarity-align planar initial guess to the canonical pin frame
-            let mut init_uv = uvs.clone();
-            let du = uvs[pin1][0] - uvs[pin0][0];
-            let dv = uvs[pin1][1] - uvs[pin0][1];
-            let plen2 = du * du + dv * dv;
-            if plen2 > 1e-18 {
-                let inv_p = d3 / plen2;
-                let cu = du * inv_p;
-                let cv = dv * inv_p;
-                let o0 = uvs[pin0];
-                for p in &mut init_uv {
-                    let rx = p[0] - o0[0];
-                    let ry = p[1] - o0[1];
-                    p[0] = rx * cu + ry * cv;
-                    p[1] = -rx * cv + ry * cu;
-                }
-            }
-            init_uv[pin0] = p0_uv;
-            init_uv[pin1] = p1_uv;
-
-            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 72 + nf_dof);
+            // Two Cauchy-Riemann rows per triangle, each contributing up to 6 x 6 products.
+            let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 72);
+            // Vertices that at least one non-degenerate triangle constrains.
+            let mut constrained = vec![false; n_verts];
             let mut row_counts = vec![0u32; nf_dof];
             let mut atb = vec![0.0f64; nf_dof];
 
@@ -596,6 +595,9 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                 let n_tri = e1.cross(e2);
                 let area2_sq = n_tri.len_sq();
                 if area2_sq < 1e-24 { continue; }
+                constrained[i0] = true;
+                constrained[i1] = true;
+                constrained[i2] = true;
 
                 // Scalar triple product identity: y2 = e2 · ((n_tri/area2) × (e1/l1)) = area2 / l1 > 0,
                 // so x1 * y2 = area2 > 0, sgn = +1, denom = area2, and gx = [-1/l1, 1/l1, 0].
@@ -641,66 +643,15 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                 }
             }
 
-            for (r, cnt) in row_counts.iter_mut().enumerate() {
-                triplets.push((r as u32, r as u32, 1e-9));
-                *cnt += 1;
-            }
-            // O(N) stable counting-bucket scatter by row `r`, followed by L1-local stable sort by
-            // column `c` per row. Preserves exact triangle accumulation order for every `(r, c)`.
-            let mut bucket_off = vec![0usize; nf_dof + 1];
-            for r in 0..nf_dof {
-                bucket_off[r + 1] = bucket_off[r] + row_counts[r] as usize;
-            }
-            let total_t = bucket_off[nf_dof];
-            let mut write_pos = bucket_off[..nf_dof].to_vec();
-            let mut row_entries = vec![(0u32, 0.0f64); total_t];
-            for &(r, c, v) in &triplets {
-                let ru = r as usize;
-                let pos = write_pos[ru];
-                write_pos[ru] = pos + 1;
-                row_entries[pos] = (c, v);
-            }
+            let NormalMatrix { row_ptr, col_idx, row_val, inv_diag } =
+                NormalMatrix::assemble(nf_dof, &row_counts, &triplets);
             drop(triplets);
-
-            let mut inv_diag = vec![1.0f64; nf_dof];
-            let mut row_ptr = vec![0usize; nf_dof + 1];
-            let mut col_idx: Vec<u32> = Vec::with_capacity(nf_dof * 8);
-            let mut row_val: Vec<f64> = Vec::with_capacity(nf_dof * 8);
-            let mut acc_cols: SmallVec<[u32; 24]> = SmallVec::new();
-            let mut acc_vals: SmallVec<[f64; 24]> = SmallVec::new();
-            let mut acc_pairs: SmallVec<[(u32, f64); 24]> = SmallVec::new();
-            for r in 0..nf_dof {
-                let slice = &row_entries[bucket_off[r]..bucket_off[r + 1]];
-                acc_cols.clear();
-                acc_vals.clear();
-                for &(c, v) in slice {
-                    if let Some(pos) = acc_cols.iter().position(|&ec| ec == c) {
-                        acc_vals[pos] += v;
-                    } else {
-                        acc_cols.push(c);
-                        acc_vals.push(v);
-                    }
-                }
-                acc_pairs.clear();
-                for (&c, &v) in acc_cols.iter().zip(&acc_vals) {
-                    acc_pairs.push((c, v));
-                }
-                acc_pairs.sort_unstable_by_key(|&(c, _)| c);
-                for &(c, sum) in &acc_pairs {
-                    if c as usize == r {
-                        inv_diag[r] = 1.0 / sum;
-                    }
-                    col_idx.push(c);
-                    row_val.push(sum);
-                }
-                row_ptr[r + 1] = col_idx.len();
-            }
-            debug_assert!(col_idx.iter().all(|&c| (c as usize) < nf_dof));
 
             let mut x = vec![0.0f64; nf_dof];
             for (fi, &vi) in free_verts.iter().enumerate() {
-                x[2 * fi] = init_uv[vi][0];
-                x[2 * fi + 1] = init_uv[vi][1];
+                // Start from the flat projection.
+                x[2 * fi] = planar_uvs[vi][0];
+                x[2 * fi + 1] = planar_uvs[vi][1];
             }
             let mut ap = vec![0.0f64; nf_dof];
             let mut r = vec![0.0f64; nf_dof];
@@ -723,11 +674,13 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                 p[row] = zi;
                 rz += ri * zi;
             }
-            let rz_tol = (rz.abs() * 1e-14).max(1e-18);
-            let max_iters = (nf_dof * 3).clamp(80, 480);
+            let max_iters = (2 * nf_dof).clamp(32, MAX_CG_ITERS);
+            let rz_stop = rz * CG_REL_TOL;
 
             for _ in 0..max_iters {
-                if rz.abs() <= rz_tol { break; }
+                if !rz.is_finite() || rz <= rz_stop || rz <= f64::MIN_POSITIVE {
+                    break;
+                }
                 let mut pap = 0.0f64;
                 // 4-row interleaved SpMV: hides FP64 FMA latency across 4 independent row
                 // accumulators while preserving exact left-to-right sum order per row and exact
@@ -800,7 +753,9 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                     pap += p[row] * sum;
                     row += 1;
                 }
-                if pap.abs() < 1e-22 { break; }
+                if !pap.is_finite() || pap <= 0.0 {
+                    break;
+                }
                 let alpha = rz / pap;
                 let mut rz_new = 0.0f64;
                 for i in 0..nf_dof {
@@ -818,7 +773,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                 rz = rz_new;
             }
 
-            let mut solved_uvs = init_uv;
+            let mut solved_uvs = pin_vals;
             let mut all_ok = true;
             for (fi, &vi) in free_verts.iter().enumerate() {
                 let (u, v) = (x[2 * fi], x[2 * fi + 1]);
@@ -839,14 +794,27 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
                 if uv_area < 0.0 {
                     for uv in &mut solved_uvs { uv[0] = -uv[0]; }
                 }
-                if uv_area.abs() > 1e-12 {
-                    let (lscm_bad, _) =
-                        count_bad_uv_tris_cached(&tris, &tri_area3, &solved_uvs, area_3d);
-                    // Prefer LSCM whenever it achieves zero inversions or beats planar fallback
-                    if lscm_bad == 0 || lscm_bad <= best_bad {
-                        uvs = solved_uvs;
-                        best_bad = lscm_bad;
+                // A vertex that only degenerate triangles use has no equation. Drop it on a
+                // neighbour so it cannot stretch the chart outline.
+                for lv in &face_local_verts {
+                    let anchor = lv.iter().copied().find(|&v| constrained[v]).unwrap_or(pin0);
+                    for &v in lv {
+                        if !constrained[v] {
+                            solved_uvs[v] = solved_uvs[anchor];
+                        }
                     }
+                }
+                let (solved_bad, _) =
+                    count_bad_uv_tris_cached(&tris, &tri_area3, &solved_uvs, area_3d);
+                let improves = if solved_bad == 0 && best_bad == 0 {
+                    let stretch = |uv: &[[f64; 2]]| chart_uv_distortion(mesh, &local_to_global, &tris, uv).0;
+                    stretch(&solved_uvs) <= stretch(&uvs)
+                } else {
+                    solved_bad < best_bad
+                };
+                if improves {
+                    uvs = solved_uvs;
+                    best_bad = solved_bad;
                 }
             }
         }
@@ -876,6 +844,80 @@ fn solve_chart_lscm(mesh: &PolyMesh, prep: &UvMeshPrep, faces: &[usize]) -> Char
     orient_and_normalize_chart(mesh, faces, face_local_verts, uvs, area_3d, best_bad, Some(&tris))
 }
 
+/// Added to every diagonal entry of the chart matrix, so that a vertex no triangle constrains
+/// still gives a definite system. The amount is absolute, while the entries fall with the fourth
+/// power of the triangle size.
+const DIAGONAL_LIFT: f64 = 1e-9;
+
+/// Symmetric least-squares matrix in compressed rows, with its inverse diagonal for
+/// preconditioning.
+struct NormalMatrix {
+    row_ptr: Vec<usize>,
+    col_idx: Vec<u32>,
+    row_val: Vec<f64>,
+    inv_diag: Vec<f64>,
+}
+
+impl NormalMatrix {
+    /// Sum `(row, column, value)` contributions into an `n` by `n` matrix, columns ascending.
+    ///
+    /// `row_counts` holds the number of contributions per row. They are first grouped by row in
+    /// input order, then each row is summed in a dense scratch row. Every entry is thus summed in
+    /// input order, so results repeat bit for bit, and only the few distinct columns of a row are
+    /// ever sorted.
+    fn assemble(n: usize, row_counts: &[u32], contributions: &[(u32, u32, f64)]) -> Self {
+        let mut group_start = Vec::with_capacity(n + 1);
+        let mut total = 0usize;
+        group_start.push(0);
+        for &count in row_counts {
+            total += count as usize;
+            group_start.push(total);
+        }
+        let mut grouped = vec![(0u32, 0.0f64); total];
+        let mut cursor = group_start.clone();
+        for &(row, col, value) in contributions {
+            let slot = &mut cursor[row as usize];
+            grouped[*slot] = (col, value);
+            *slot += 1;
+        }
+
+        let mut out = Self {
+            row_ptr: Vec::with_capacity(n + 1),
+            col_idx: Vec::new(),
+            row_val: Vec::new(),
+            inv_diag: Vec::with_capacity(n),
+        };
+        out.row_ptr.push(0);
+        let mut sums = vec![0.0f64; n];
+        // The last row that touched each column; `usize::MAX` for none yet.
+        let mut touched_by = vec![usize::MAX; n];
+        let mut columns: Vec<u32> = Vec::new();
+        for row in 0..n {
+            // The diagonal is always present, even in a row without contributions.
+            columns.clear();
+            columns.push(row as u32);
+            touched_by[row] = row;
+            sums[row] = 0.0;
+            for &(col, value) in &grouped[group_start[row]..group_start[row + 1]] {
+                let c = col as usize;
+                if touched_by[c] != row {
+                    touched_by[c] = row;
+                    sums[c] = 0.0;
+                    columns.push(col);
+                }
+                sums[c] += value;
+            }
+            sums[row] += DIAGONAL_LIFT;
+            columns.sort_unstable();
+            out.col_idx.extend_from_slice(&columns);
+            out.row_val.extend(columns.iter().map(|&c| sums[c as usize]));
+            out.inv_diag.push(1.0 / sums[row]);
+            out.row_ptr.push(out.col_idx.len());
+        }
+        out
+    }
+}
+
 /// Apply exact 2D Monotone-Chain Convex Hull + Rotating-Calipers OBB orientation and uniform
 /// 3D-surface-area texel-density scaling to a parameterized chart.
 fn orient_and_normalize_chart(
@@ -888,7 +930,7 @@ fn orient_and_normalize_chart(
     tris: Option<&[[usize; 3]]>,
 ) -> Chart {
     let mut pts: Vec<[f64; 2]> = uvs.clone();
-    pts.sort_shared_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
     let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -965,21 +1007,13 @@ fn orient_and_normalize_chart(
     // Normalize chart to uniform texel density: scale UV area to match 3D surface area!
     let mut uv_area_abs = 0.0f64;
     if let Some(tris) = tris {
-        for &[a, b, c] in tris {
-            uv_area_abs += 0.5
-                * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                    - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-                .abs();
+        for &t in tris {
+            uv_area_abs += signed_uv_area(&uvs, t).abs();
         }
     } else {
-        for (idx, &fi) in faces.iter().enumerate() {
-            let lv = &face_local_verts[idx];
+        for (lv, &fi) in face_local_verts.iter().zip(faces) {
             for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                let (a, b, c) = (lv[ca], lv[cb], lv[cc]);
-                uv_area_abs += 0.5
-                    * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                        - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-                    .abs();
+                uv_area_abs += signed_uv_area(&uvs, [lv[ca], lv[cb], lv[cc]]).abs();
             }
         }
     }
@@ -1012,6 +1046,7 @@ fn wrap_pi_uv(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI
 }
 
+/// Same count as [`count_bad_uv_tris_cached`] for callers without a triangle list.
 fn count_bad_uv_tris(
     mesh: &PolyMesh,
     faces: &[usize],
@@ -1019,48 +1054,177 @@ fn count_bad_uv_tris(
     uvs: &[[f64; 2]],
     area_3d: f64,
 ) -> (usize, f64) {
-    let mut uv_area_abs = 0.0f64;
-    for (idx, &fi) in faces.iter().enumerate() {
-        let lv = &face_local_verts[idx];
-        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-            let (a, b, c) = (lv[ca], lv[cb], lv[cc]);
-            uv_area_abs += 0.5
-                * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                    - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-                .abs();
-        }
-    }
-    let scale_sq = if uv_area_abs > 1e-18 && area_3d > 1e-18 {
-        area_3d / uv_area_abs
-    } else {
-        1.0
-    };
-    let mut bad = 0usize;
-    for (idx, &fi) in faces.iter().enumerate() {
-        let lv = &face_local_verts[idx];
+    let mut tris = Vec::with_capacity(faces.len() * 2);
+    let mut areas = Vec::with_capacity(faces.len() * 2);
+    for (lv, &fi) in face_local_verts.iter().zip(faces) {
         let fv = &mesh.faces[fi].verts;
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-            let va = mesh.verts[fv[ca]];
-            let vb = mesh.verts[fv[cb]];
-            let vc = mesh.verts[fv[cc]];
-            let a3 = 0.5 * (vb - va).cross(vc - va).len();
-            let (a, b, c) = (lv[ca], lv[cb], lv[cc]);
-            let sa = 0.5
-                * ((uvs[b][0] - uvs[a][0]) * (uvs[c][1] - uvs[a][1])
-                    - (uvs[c][0] - uvs[a][0]) * (uvs[b][1] - uvs[a][1]))
-                * scale_sq;
-            if a3 <= 1e-12 {
-                if !sa.is_finite() || sa < -1e-12 {
-                    bad += 1;
-                }
+            let (va, vb, vc) = (mesh.verts[fv[ca]], mesh.verts[fv[cb]], mesh.verts[fv[cc]]);
+            tris.push([lv[ca], lv[cb], lv[cc]]);
+            areas.push(0.5 * (vb - va).cross(vc - va).len());
+        }
+    }
+    count_bad_uv_tris_cached(&tris, &areas, uvs, area_3d)
+}
+
+/// Lay a single face out as a convex polygon inscribed in a circle, its corners spaced by edge
+/// length. Every triangle that keeps the corner order is positively oriented there, so this is the
+/// fold-free last resort for a face whose own outline cannot be projected.
+fn convex_face_chart(mesh: &PolyMesh, prep: &UvMeshPrep, fi: usize) -> Chart {
+    let fv = &mesh.faces[fi].verts;
+    let k = fv.len();
+    let edge = |i: usize| {
+        let len = (mesh.verts[fv[(i + 1) % k]] - mesh.verts[fv[i]]).len();
+        if len.is_finite() { len } else { 0.0 }
+    };
+    let perimeter: f64 = (0..k).map(edge).sum();
+    // Every edge gets a minimum arc, so no corner ever lands on another one.
+    let floor = perimeter.max(1e-9) * 0.02 / k.max(1) as f64;
+    let arcs: Vec<f64> = (0..k).map(|i| edge(i).max(floor)).collect();
+    let turn = std::f64::consts::TAU / arcs.iter().sum::<f64>().max(f64::MIN_POSITIVE);
+    let area_3d = prep.face_a[fi];
+    let radius = (area_3d / std::f64::consts::PI).sqrt().max(1e-6);
+    let mut angle = 0.0f64;
+    let mut uvs = Vec::with_capacity(k);
+    for arc in arcs {
+        uvs.push([radius * angle.cos(), radius * angle.sin()]);
+        angle += arc * turn;
+    }
+    let corners = vec![(0..k).collect::<Vec<usize>>()];
+    let (bad, _) = count_bad_uv_tris(mesh, &[fi], &corners, &uvs, area_3d);
+    orient_and_normalize_chart(mesh, &[fi], corners, uvs, area_3d, bad, None)
+}
+
+/// Shortest surface distance from the nearest source to every listed face, walking from centroid to
+/// centroid and charging extra for bends, plus the index of that source. Unreached faces keep an
+/// infinite distance. Ties go to the lower list position.
+fn face_distances(
+    prep: &UvMeshPrep,
+    faces: &[usize],
+    slot_of: &HashMap<usize, usize>,
+    sources: &[usize],
+) -> (Vec<f64>, Vec<usize>) {
+    let mut dist = vec![f64::INFINITY; faces.len()];
+    let mut owner = vec![0usize; faces.len()];
+    let mut heap = BinaryHeap::new();
+    for (si, &slot) in sources.iter().enumerate() {
+        dist[slot] = 0.0;
+        owner[slot] = si;
+        heap.push(Reverse((0u64, slot)));
+    }
+    while let Some(Reverse((key, slot))) = heap.pop() {
+        // Bit patterns of non-negative floats sort like the floats themselves.
+        if key != dist[slot].to_bits() {
+            continue;
+        }
+        let fi = faces[slot];
+        for nb in &prep.face_nbrs[fi] {
+            let Some(&to) = slot_of.get(nb) else {
                 continue;
-            }
-            if !sa.is_finite() || sa <= 1e-6 * a3 {
-                bad += 1;
+            };
+            let bend = 1.0 - prep.face_n[fi].dot(prep.face_n[*nb]);
+            let step = (prep.face_c[*nb] - prep.face_c[fi]).len() * (1.0 + 2.0 * bend);
+            let step = if step.is_finite() { step.max(0.0) } else { 1.0 };
+            let reach = dist[slot] + step;
+            if reach < dist[to] {
+                dist[to] = reach;
+                owner[to] = owner[slot];
+                heap.push(Reverse((reach.to_bits(), to)));
             }
         }
     }
-    (bad, uv_area_abs)
+    (dist, owner)
+}
+
+/// Halve a face list (two or more faces) between two faces that are far apart on the surface. Each
+/// face goes to the nearer one, so both halves are non-empty and hang together.
+fn halve_by_distance(prep: &UvMeshPrep, faces: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let slot_of: HashMap<usize, usize> = faces.iter().enumerate().map(|(i, &fi)| (fi, i)).collect();
+    let farthest_from = |from: usize| {
+        let (dist, _) = face_distances(prep, faces, &slot_of, &[from]);
+        let mut best = if from == 0 { 1 } else { 0 };
+        for (i, d) in dist.iter().enumerate() {
+            if i != from && *d > dist[best] {
+                best = i;
+            }
+        }
+        best
+    };
+    let first = farthest_from(0);
+    let second = farthest_from(first);
+    let (dist, owner) = face_distances(prep, faces, &slot_of, &[first, second]);
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (i, &fi) in faces.iter().enumerate() {
+        if owner[i] == 0 && dist[i].is_finite() {
+            a.push(fi);
+        } else {
+            b.push(fi);
+        }
+    }
+    (a, b)
+}
+
+/// Cut a solved chart across its long side into `bands` slices of equal length, reusing its UVs.
+/// Faces are never cut, so each one joins the slice that holds its centre. `None` when nothing was
+/// separated or a slice could not be lifted out without folds.
+fn slice_into_bands(
+    mesh: &PolyMesh,
+    prep: &UvMeshPrep,
+    chart: &Chart,
+    bands: usize,
+) -> Option<Vec<Chart>> {
+    let (axis, span) = if chart.w >= chart.h { (0, chart.w) } else { (1, chart.h) };
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); bands];
+    for (lv, &fi) in chart.face_local_verts.iter().zip(&chart.faces) {
+        let (lo, hi) = lv
+            .iter()
+            .map(|&v| chart.uvs[v][axis])
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        let at = 0.5 * (lo + hi) / span * bands as f64;
+        groups[(at.max(0.0) as usize).min(bands - 1)].push(fi);
+    }
+    if groups.iter().filter(|g| !g.is_empty()).count() < 2 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for group in groups.iter().filter(|g| !g.is_empty()) {
+        for part in split_connected_components(group, &prep.face_nbrs) {
+            out.push(slice_existing_chart_uvs(mesh, chart, &part)?);
+        }
+    }
+    Some(out)
+}
+
+/// Slice charts that are much longer than the side of a square holding the whole surface. All charts
+/// share one texel density, so the longest one alone sets the size of the atlas.
+fn shorten_long_charts(
+    mesh: &PolyMesh,
+    prep: &UvMeshPrep,
+    charts: Vec<Chart>,
+    policy: &UvPolicy,
+) -> Vec<Chart> {
+    let square = prep.total_area.sqrt();
+    let limit = (square * policy.target_max_side_mult).max(1e-4);
+    // Exact unrolled bands are distortion-free with a single seam, so they get more room.
+    let exact_limit = limit.max(square * 1.5);
+    let mut out = Vec::with_capacity(charts.len());
+    let mut todo: VecDeque<(Chart, usize)> = charts.into_iter().map(|c| (c, 0)).collect();
+    while let Some((chart, depth)) = todo.pop_front() {
+        let (long, short) = (chart.w.max(chart.h), chart.w.min(chart.h));
+        let allowed = if chart.analytic_iso { exact_limit.max(2.4 * short) } else { limit };
+        if long > allowed && depth < policy.strip_max_depth && chart.faces.len() >= 2 {
+            let bands = ((long / allowed).ceil() as usize).clamp(2, chart.faces.len());
+            let shorter = |parts: &Vec<Chart>| {
+                parts.iter().all(|c| c.w.max(c.h) <= long * policy.strip_gain_ratio)
+            };
+            if let Some(parts) = slice_into_bands(mesh, prep, &chart, bands).filter(shorter) {
+                todo.extend(parts.into_iter().map(|c| (c, depth + 1)));
+                continue;
+            }
+        }
+        out.push(chart);
+    }
+    out
 }
 
 /// Slice a subset `sub_faces` directly out of an already-unwrapped zero-inversion `Chart`,
@@ -1120,8 +1284,7 @@ fn extract_analytic_curved_charts(mesh: &PolyMesh, prep: &UvMeshPrep) -> (Vec<bo
         return (claimed, out_charts);
     }
 
-    let mut bb_min = Vec3::splat(f64::INFINITY);
-    let mut bb_max = Vec3::splat(f64::NEG_INFINITY);
+    let (mut bb_min, mut bb_max) = (mesh.verts[0], mesh.verts[0]);
     for &v in &mesh.verts {
         bb_min = bb_min.min(v);
         bb_max = bb_max.max(v);
@@ -2006,8 +2169,7 @@ fn extract_structured_quad_grid_charts(
         return out_charts;
     }
 
-    let mut bb_min = Vec3::splat(f64::INFINITY);
-    let mut bb_max = Vec3::splat(f64::NEG_INFINITY);
+    let (mut bb_min, mut bb_max) = (mesh.verts[0], mesh.verts[0]);
     for &v in &mesh.verts {
         bb_min = bb_min.min(v);
         bb_max = bb_max.max(v);
@@ -2212,7 +2374,7 @@ fn try_unwrap_quad_grid_component(
 
     if corners.len() == 4 {
         // Case A: Open `R x C` curved quad sheet
-        corners.sort_shared_by_key(|&h| (he_orig(h), he_dest(h)));
+        corners.sort_by_key(|&h| (he_orig(h), he_dest(h)));
         let h00 = corners[0];
         let mut row0 = Vec::new();
         let mut cur = Some(h00);
@@ -2783,47 +2945,31 @@ fn try_pack_single(
     Some(placed)
 }
 
+/// Rectangle indices by descending `keys`, compared one after the other. Ties keep their order.
+fn order_descending<const N: usize>(sizes: &[(f64, f64)], keys: impl Fn(f64, f64) -> [f64; N]) -> Vec<usize> {
+    let keys: Vec<[f64; N]> = sizes.iter().map(|&(w, h)| keys(w, h)).collect();
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by(|&a, &b| {
+        let mut by_key = keys[b].iter().zip(&keys[a]).map(|(kb, ka)| kb.total_cmp(ka));
+        by_key.find(|ordering| ordering.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    order
+}
+
 /// Multi-strategy MaxRects packer: tries the policy's predicted `(sort, heuristic)` first,
 /// then falls back across 6 sort orders × 4 fast heuristics + ContactPoint + 2-opt swaps.
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
     let n = sizes.len();
     let mut scratch = PackScratch::new(n);
-    let mut ord_max: Vec<usize> = (0..n).collect();
-    ord_max.sort_shared_by(|&a, &b| {
-        sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
-            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
-    });
-    let mut ord_area: Vec<usize> = (0..n).collect();
-    ord_area.sort_shared_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
-    let mut ord_perim: Vec<usize> = (0..n).collect();
-    ord_perim.sort_shared_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
-
-    let mut ord_diff: Vec<usize> = (0..n).collect();
-    ord_diff.sort_shared_by(|&a, &b| {
-        (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
-            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
-    });
-    let mut ord_min: Vec<usize> = (0..n).collect();
-    ord_min.sort_shared_by(|&a, &b| {
-        sizes[b]
-            .0
-            .min(sizes[b].1)
-            .total_cmp(&sizes[a].0.min(sizes[a].1))
-            .then_with(|| {
-                sizes[b]
-                    .0
-                    .max(sizes[b].1)
-                    .total_cmp(&sizes[a].0.max(sizes[a].1))
-            })
-    });
-    let mut ord_ratio: Vec<usize> = (0..n).collect();
-    ord_ratio.sort_shared_by(|&a, &b| {
-        let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
-        let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
-        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
-    });
-
-    let all_ords = [&ord_max, &ord_area, &ord_perim, &ord_diff, &ord_min, &ord_ratio];
+    // `UvPolicy::primary_sort` is an index into this list.
+    let all_ords = [
+        order_descending(sizes, |w, h| [w.max(h), w * h]),
+        order_descending(sizes, |w, h| [w * h]),
+        order_descending(sizes, |w, h| [w + h]),
+        order_descending(sizes, |w, h| [(w - h).abs(), w * h]),
+        order_descending(sizes, |w, h| [w.min(h), w.max(h)]),
+        order_descending(sizes, |w, h| [w.max(h) / w.min(h).max(1e-6), w * h]),
+    ];
     let p_sort = (policy.primary_sort as usize).min(all_ords.len() - 1);
     let p_heur = match policy.primary_heur {
         0 => PackHeuristic::Bssf,
@@ -2833,13 +2979,13 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
         _ => PackHeuristic::Cp,
     };
     if !matches!(p_heur, PackHeuristic::Cp) || n <= 36 {
-        if let Some(p) = try_pack_single(sizes, all_ords[p_sort], p_heur, bin, pad, &mut scratch) {
+        if let Some(p) = try_pack_single(sizes, &all_ords[p_sort], p_heur, bin, pad, &mut scratch) {
             return Some(p);
         }
     }
 
     // Fast heuristics first, then deeper ContactPoint & extra sort orders
-    for (oi, &ord) in all_ords.iter().enumerate() {
+    for (oi, ord) in all_ords.iter().enumerate() {
         for (hi, heur) in [
             PackHeuristic::Bssf,
             PackHeuristic::Blsf,
@@ -2858,11 +3004,11 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
         }
     }
     if n <= 36 {
-        for &(oi, ord) in &[(1usize, &ord_area), (0usize, &ord_max), (2usize, &ord_perim)] {
+        for oi in [1, 0, 2] {
             if oi == p_sort && matches!(p_heur, PackHeuristic::Cp) {
                 continue;
             }
-            if let Some(p) = try_pack_single(sizes, ord, PackHeuristic::Cp, bin, pad, &mut scratch) {
+            if let Some(p) = try_pack_single(sizes, &all_ords[oi], PackHeuristic::Cp, bin, pad, &mut scratch) {
                 return Some(p);
             }
         }
@@ -2870,7 +3016,7 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64, policy: &UvPolicy
     // Deterministic local 2-opt order swap search for compact chart sets (boosts 5-28 chart meshes!)
     let perm_trials: usize = policy.perm_trials;
     if (4..=28).contains(&n) && perm_trials > 0 {
-        let mut ord = ord_area.clone();
+        let mut ord = all_ords[1].clone();
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (n as u64);
         for _ in 0..perm_trials {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -3193,7 +3339,7 @@ fn unwrap_lscm_inner(
     let face_nbrs = &prep.face_nbrs;
     let total_mesh_area = prep.total_area;
 
-    // Pass 1: Zero-inversion repair + recursive concave/hollow chart bisection.
+    // Pass 1: solve every chart, divide the folded ones, then try to split wasteful outlines.
     charts.reserve(chart_face_lists.len() + 16);
     let mut pending: VecDeque<(Vec<usize>, Option<Chart>, usize)> = chart_face_lists
         .into_iter()
@@ -3205,7 +3351,6 @@ fn unwrap_lscm_inner(
     let split_max_depth: usize = policy.split_max_depth;
     let waste_frac: f64 = policy.waste_frac;
     let min_child_faces: usize = if split_min_faces <= 4 { 1 } else { 2 };
-    let inv_max_depth: usize = 10;
     while !pending.is_empty() {
         // When multiple large unsolved charts (>=128 faces each, e.g., bisected curved spheres)
         // are queued, solve them across up to 4 threads (parent runs chunk 0 directly) while
@@ -3267,78 +3412,16 @@ fn unwrap_lscm_inner(
             None => solve_chart_lscm(mesh, prep, &fl),
         };
 
-        // Priority 1: eliminate any inverted or collapsed UV triangles by splitting offending charts
-        if ch.bad_tris > 0 && fl.len() >= 2 && depth < inv_max_depth {
-            let mut bad_faces = Vec::new();
-            let mut good_faces = Vec::new();
-            for (lfi, &fi) in ch.faces.iter().enumerate() {
-                let lv = &ch.face_local_verts[lfi];
-                let fv = &mesh.faces[fi].verts;
-                let mut face_bad = false;
-                for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                    let a3 = 0.5
-                        * (mesh.verts[fv[cb]] - mesh.verts[fv[ca]])
-                            .cross(mesh.verts[fv[cc]] - mesh.verts[fv[ca]])
-                            .len();
-                    let (a, b, c) = (lv[ca], lv[cb], lv[cc]);
-                    let sa = 0.5
-                        * ((ch.uvs[b][0] - ch.uvs[a][0]) * (ch.uvs[c][1] - ch.uvs[a][1])
-                            - (ch.uvs[c][0] - ch.uvs[a][0]) * (ch.uvs[b][1] - ch.uvs[a][1]));
-                    if a3 <= 1e-12 {
-                        if !sa.is_finite() || sa < -1e-12 {
-                            face_bad = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    if !sa.is_finite() || sa <= 1e-6 * a3 {
-                        face_bad = true;
-                        break;
-                    }
-                }
-                if face_bad {
-                    bad_faces.push(fi);
-                } else {
-                    good_faces.push(fi);
-                }
+        // Repair: a folded chart is halved until every part unfolds. Each half has fewer faces, and a
+        // lone face always has a fold-free layout, so this ends.
+        if ch.bad_tris > 0 {
+            if let [only] = fl[..] {
+                let relaid = convex_face_chart(mesh, prep, only);
+                charts.push(if relaid.bad_tris < ch.bad_tris { relaid } else { ch });
+                continue;
             }
-            let halves = if !bad_faces.is_empty() && !good_faces.is_empty() {
-                [good_faces, bad_faces]
-            } else {
-                // Split along the longest 3D bounding-box axis (or mid-index fallback)
-                let mut a_faces = Vec::new();
-                let mut b_faces = Vec::new();
-                let mut bb_min = Vec3::splat(f64::INFINITY);
-                let mut bb_max = Vec3::splat(f64::NEG_INFINITY);
-                for &fi in &fl {
-                    let c = mesh.face_centroid(fi);
-                    bb_min = bb_min.min(c);
-                    bb_max = bb_max.max(c);
-                }
-                let ext = bb_max - bb_min;
-                let axis = if ext.x >= ext.y && ext.x >= ext.z {
-                    0
-                } else if ext.y >= ext.z {
-                    1
-                } else {
-                    2
-                };
-                let mid = 0.5 * (bb_min.to_array()[axis] + bb_max.to_array()[axis]);
-                for &fi in &fl {
-                    if mesh.face_centroid(fi).to_array()[axis] <= mid {
-                        a_faces.push(fi);
-                    } else {
-                        b_faces.push(fi);
-                    }
-                }
-                if a_faces.is_empty() || b_faces.is_empty() {
-                    let half = fl.len() / 2;
-                    a_faces = fl[..half].to_vec();
-                    b_faces = fl[half..].to_vec();
-                }
-                [a_faces, b_faces]
-            };
-            for half in halves {
+            let (a_faces, b_faces) = halve_by_distance(prep, &fl);
+            for half in [a_faces, b_faces] {
                 for comp in split_connected_components(&half, face_nbrs) {
                     pending.push_back((comp, None, depth + 1));
                 }
@@ -3346,19 +3429,23 @@ fn unwrap_lscm_inner(
             continue;
         }
 
-        // Priority 2: bisect hollow/concave charts that waste significant atlas area
+        // Concave-outline bisection: a chart that fills little of its rectangle may pack better in parts.
         // Uses 28-cut (`U / V / +45° / -45° × 7 fracs`) pre-ranking via `score_split_cut`,
         // running exact LSCM only on the Top-3 ranked cuts (3.3× fewer solves than brute-force!).
         let ch_bb = (ch.w * ch.h).max(1e-9);
         let area3: f64 = ch.faces.iter().map(|&fi| prep.face_a[fi]).sum();
         let fill = area3 / ch_bb;
         let waste_significant = (ch_bb - area3) > waste_frac * total_mesh_area.max(1e-6);
-        if depth < split_max_depth && fl.len() >= split_min_faces && fill < split_fill_thresh && waste_significant {
+        if depth < split_max_depth
+            && ch.faces.len() >= split_min_faces.max(2)
+            && fill < split_fill_thresh
+            && waste_significant
+        {
             type SplitCandidate = (f64, Vec<(Vec<usize>, Chart)>);
             let mut best_children: Option<SplitCandidate> = None;
             let split_pad_weight: f64 = 0.0050;
             let mut cands = generate_cut_candidates(&ch, &prep.face_a, ch_bb, area3, fill, depth, min_child_faces);
-            cands.sort_shared_by_key(|a| std::cmp::Reverse(a.score));
+            cands.sort_by_key(|c| Reverse(c.score));
 
             let collecting_oracle = oracle_out.is_some();
             let eval_limit = if collecting_oracle { cands.len() } else { cands.len().min(3) };
@@ -3424,10 +3511,7 @@ fn unwrap_lscm_inner(
                     };
                     for res in results.into_iter().flatten() {
                         let (sum_bb, comps) = res;
-                        let better = match &best_children {
-                            None => true,
-                            Some((b, _)) => sum_bb < *b,
-                        };
+                        let better = best_children.as_ref().is_none_or(|(b, _)| sum_bb < *b);
                         if better {
                             best_children = Some((sum_bb, comps));
                         }
@@ -3484,10 +3568,7 @@ fn unwrap_lscm_inner(
                             exact_gain,
                         });
                     }
-                    let better = match &best_children {
-                        None => true,
-                        Some((b, _)) => sum_bb < *b,
-                    };
+                    let better = best_children.as_ref().is_none_or(|(b, _)| sum_bb < *b);
                     if !any_bad && !pruned && sum_bb < gain_limit && better {
                         best_children = Some((sum_bb, comps));
                     }
@@ -3510,92 +3591,8 @@ fn unwrap_lscm_inner(
         charts.push(ch);
     }
 
-    // Pass 2: Bisect ultra-elongated multi-face strips whose length forces the square UV atlas
-    // to bloat far beyond `sqrt(total_mesh_area)` (e.g., long rails, beams, trim strips).
-    let target_max_side = (total_mesh_area.sqrt() * policy.target_max_side_mult).max(1e-4);
-    let analytic_max_side = (total_mesh_area.sqrt() * 1.50).max(target_max_side);
-    let mut final_charts: Vec<Chart> = Vec::with_capacity(charts.len() + 16);
-    let mut long_queue: VecDeque<(Chart, usize)> = charts.into_iter().map(|c| (c, 0)).collect();
-    while let Some((ch, depth)) = long_queue.pop_front() {
-        let max_side = ch.w.max(ch.h);
-        let min_side = ch.w.min(ch.h).max(1e-6);
-        let strip_over = if ch.analytic_iso {
-            max_side > analytic_max_side && max_side > 2.4 * min_side
-        } else {
-            max_side > target_max_side
-        };
-        if depth < policy.strip_max_depth && ch.faces.len() >= 2 && strip_over {
-            let split_u = ch.w >= ch.h;
-            let span = if split_u { ch.w } else { ch.h };
-            let mut best_split: Option<(f64, Vec<Chart>)> = None;
-            for &frac in &[0.50f64, 0.40, 0.60, 0.30, 0.70] {
-                let cut = span * frac;
-                let mut a_faces = Vec::new();
-                let mut b_faces = Vec::new();
-                for (lfi, &fi) in ch.faces.iter().enumerate() {
-                    let lv = &ch.face_local_verts[lfi];
-                    let avg = lv
-                        .iter()
-                        .map(|&v| if split_u { ch.uvs[v][0] } else { ch.uvs[v][1] })
-                        .sum::<f64>()
-                        / (lv.len().max(1) as f64);
-                    if avg <= cut {
-                        a_faces.push(fi);
-                    } else {
-                        b_faces.push(fi);
-                    }
-                }
-                if a_faces.is_empty() || b_faces.is_empty() {
-                    continue;
-                }
-                let side_limit = match &best_split {
-                    Some((b, _)) => (max_side * policy.strip_gain_ratio).min(*b),
-                    None => max_side * policy.strip_gain_ratio,
-                };
-                let mut subs = Vec::new();
-                let mut worst_side = 0.0f64;
-                let mut ok = true;
-                for half in [a_faces, b_faces] {
-                    for comp in split_connected_components(&half, face_nbrs) {
-                        let sub = if ch.bad_tris == 0 {
-                            slice_existing_chart_uvs(mesh, &ch, &comp)
-                                .unwrap_or_else(|| solve_chart_lscm(mesh, prep, &comp))
-                        } else {
-                            solve_chart_lscm(mesh, prep, &comp)
-                        };
-                        if sub.bad_tris > ch.bad_tris {
-                            ok = false;
-                            break;
-                        }
-                        worst_side = worst_side.max(sub.w.max(sub.h));
-                        if worst_side >= side_limit {
-                            ok = false;
-                            break;
-                        }
-                        subs.push(sub);
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                let better = match &best_split {
-                    None => true,
-                    Some((b, _)) => worst_side < *b,
-                };
-                if ok && worst_side < max_side * policy.strip_gain_ratio && better {
-                    best_split = Some((worst_side, subs));
-                }
-            }
-            if let Some((_, subs)) = best_split {
-                for sub in subs {
-                    long_queue.push_back((sub, depth + 1));
-                }
-                continue;
-            }
-        }
-        final_charts.push(ch);
-    }
-    let charts = final_charts;
+    // Pass 2: slice charts that would dictate the atlas size on their own.
+    let charts = shorten_long_charts(mesh, prep, charts, &policy);
 
     let sizes: Vec<(f64, f64)> = charts.iter().map(|c| (c.w, c.h)).collect();
     let total_rect_area: f64 = sizes.iter().map(|(w, h)| w * h).sum();
@@ -4025,9 +4022,22 @@ mod tests {
     use crate::primitives::{make_box, make_cylinder, make_sphere};
 
     #[test]
+    fn normal_matrix_sums_repeats_and_always_has_a_diagonal() {
+        // Row 1 has no contributions; (2, 0) and (0, 2) are given in two parts.
+        let parts =
+            [(2, 2, 4.0), (0, 2, 1.0), (2, 0, 0.5), (0, 0, 2.0), (0, 2, 0.5), (2, 0, 1.0)];
+        let m = NormalMatrix::assemble(3, &[3, 0, 3], &parts);
+        assert_eq!(m.row_ptr, [0, 2, 3, 5]);
+        assert_eq!(m.col_idx, [0, 2, 1, 0, 2]);
+        let lift = DIAGONAL_LIFT;
+        assert_eq!(m.row_val, [2.0 + lift, 1.5, lift, 1.5, 4.0 + lift]);
+        assert_eq!(m.inv_diag, [1.0 / (2.0 + lift), 1.0 / lift, 1.0 / (4.0 + lift)]);
+    }
+
+    #[test]
     fn unwrap_lscm_fast_csr_pcg_and_maxrects_are_deterministic_and_fold_free() {
-        // Curved closed sphere exercises parallel large-chart batching, O(N) counting-bucket CSR,
-        // SmallVec row accumulation, u32 fused PCG, and child-solve reuse.
+        // Curved closed sphere exercises parallel large-chart batching, compressed row
+        // assembly, the fused PCG loop, and child-solve reuse.
         let base_sph = make_sphere(1.0, 24, 16, 1);
         let mut s1 = base_sph.clone();
         let mut s2 = base_sph;
@@ -4068,5 +4078,78 @@ mod tests {
                 assert_eq!(fa.uvs, fb.uvs);
             }
         }
+    }
+    /// Every corner has a UV inside the unit square, and nothing with 3D area is flipped or crushed.
+    fn assert_sound_layout(label: &str, mesh: &PolyMesh, stats: &UvStats) {
+        assert_eq!(stats.inverted_tris, 0, "{label}: {stats:?}");
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            assert_eq!(face.uvs.len(), face.verts.len(), "{label}: face {fi}");
+            assert!(face.uvs.iter().flatten().all(|c| (0.0..=1.0).contains(c)), "{label}: face {fi}");
+            let uvs: Vec<[f64; 2]> = face.uvs.iter().map(|t| t.map(f64::from)).collect();
+            for tri in mesh.triangulate_face_corners(fi) {
+                let [a, b, c] = tri.map(|k| mesh.verts[face.verts[k]]);
+                if (b - a).cross(c - a).len() > 1e-6 {
+                    assert!(signed_uv_area(&uvs, tri) > 0.0, "{label}: face {fi} is folded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn untagged_curved_meshes_unwrap_without_folds() {
+        // Without analytic tags only segmentation, LSCM and the repair are left to do the work.
+        let mut shapes = vec![
+            ("sphere", make_sphere(1.0, 48, 32, 1)),
+            ("torus", crate::primitives::make_torus(2.0, 0.6, 40, 20, 1)),
+            ("icosphere", crate::primitives::make_icosphere(1.0, 3, 1)),
+            ("cylinder", make_cylinder(0.2, 9.0, 32, 1)),
+        ];
+        let mut knobbly = make_sphere(1.0, 40, 24, 1);
+        for v in &mut knobbly.verts {
+            *v = *v * (1.0 + 0.35 * (5.0 * v.x).sin() * (4.0 * v.y).cos() * (6.0 * v.z).sin());
+        }
+        shapes.push(("knobbly", knobbly));
+        for (label, mesh) in &mut shapes {
+            mesh.clear_surfaces();
+            for angle in [20.0, 45.0, 179.0] {
+                let mut again = mesh.clone();
+                let stats = unwrap_lscm(mesh, angle, 0.01).expect("unwrap");
+                assert_sound_layout(label, mesh, &stats);
+                // At 20 degrees most edges of the knobbly shape are creases, and creases are seams.
+                assert!(angle < 45.0 || stats.charts <= 60, "{label} at {angle}: {stats:?}");
+                unwrap_lscm(&mut again, angle, 0.01).expect("unwrap again");
+                assert!(mesh.faces.iter().zip(&again.faces).all(|(a, b)| a.uvs == b.uvs), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn folded_and_degenerate_faces_still_get_usable_uvs() {
+        let build = |verts: &[[f64; 3]], faces: &[&[usize]]| {
+            let mut mesh = PolyMesh::new();
+            mesh.verts = verts.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+            for face in faces {
+                mesh.add_face(face.to_vec(), 1, None);
+            }
+            mesh
+        };
+        let square = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let sliver = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for (label, mut mesh) in [
+            ("crossed quad", build(&square, &[&[0, 2, 1, 3]])),
+            ("both sides of a triangle", build(&square, &[&[0, 1, 2], &[0, 2, 1]])),
+            ("repeated corner", build(&square, &[&[0, 1, 1, 2], &[0, 2, 3]])),
+            ("sliver beside a face", build(&sliver, &[&[0, 2, 1], &[0, 1, 3]])),
+            ("only a sliver", build(&sliver, &[&[0, 1, 2]])),
+            ("all corners equal", build(&[[1.0; 3]; 3], &[&[0, 1, 2]])),
+        ] {
+            let stats = unwrap_lscm(&mut mesh, 45.0, f32::NAN).expect(label);
+            for (fi, face) in mesh.faces.iter().enumerate() {
+                assert_eq!(face.uvs.len(), face.verts.len(), "{label}: face {fi}");
+                assert!(face.uvs.iter().flatten().all(|c| (0.0..=1.0).contains(c)), "{label}: {face:?}");
+            }
+            assert_eq!(stats.inverted_tris, 0, "{label}: {stats:?}");
+        }
+        assert_eq!(unwrap_lscm(&mut PolyMesh::new(), 45.0, 0.0).unwrap_err(), "unwrap: empty mesh");
     }
 }
