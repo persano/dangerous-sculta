@@ -1,6 +1,6 @@
 # Dangerous Sculta
 
-A fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) (v0.5.0) that collects fixes and features from the community's forks and open issues. The binary, crate and package names are unchanged, so it drops in for Sculta. Licence: GPL-3.0-or-later, as upstream.
+A fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) (v0.6.0) that collects fixes and features from the community's forks and open issues. The binary, crate and package names are unchanged, so it drops in for Sculta. Licence: GPL-3.0-or-later. Upstream moved to MIT in v0.6.0 ([LICENSE-MIT](LICENSE-MIT)), but this fork keeps code written under the GPL, so as a whole it stays under the [GPL](LICENSE).
 
 ## Credits
 
@@ -13,7 +13,7 @@ A fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) (v0.5.0)
 | [onlinegill](https://github.com/onlinegill/forma) (Sukhpal Gill) | Polygon-cylinder fast path, workplane and joint checks (#917, #912, #913) |
 | [mixloom](https://github.com/mixloom/cadnap) | Concave-outline bevel test |
 
-Also here: `COPLANAR_FACES` warning (#927), deterministic convex hulls (#924).
+Also here: `COPLANAR_FACES` warning (#927).
 
 ---
 
@@ -21,7 +21,7 @@ The rest of this file is upstream's README.
 
 # Sculta
 
-[![npm version](https://img.shields.io/npm/v/sculta-3d?color=7ae08c&label=npm)](https://www.npmjs.com/package/sculta-3d) [![License: MIT](https://img.shields.io/badge/license-MIT-7ae08c)](LICENSE)
+[![npm version](https://img.shields.io/npm/v/sculta-3d?color=7ae08c&label=npm)](https://www.npmjs.com/package/sculta-3d) [![Upstream license: MIT](https://img.shields.io/badge/upstream%20license-MIT-7ae08c)](LICENSE-MIT)
 
 **3D modeling for AI agents.** Describe a part in a few lines of text and get a checked 3D model, a preview image and a CAD file. No Blender and no GPU needed.
 

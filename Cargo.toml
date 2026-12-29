@@ -24,7 +24,7 @@ default-members = [
 version = "0.6.0"
 edition = "2021"
 rust-version = "1.82"
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/wrong-nebula/sculta"
 
 [workspace.lints.rust]
