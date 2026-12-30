@@ -134,4 +134,4 @@ Never write "Prepared with AI assistance", "Checked and written up with an AI co
 
 Anything posted from the owner's account speaks in first person singular: "I", "me", "my fork". Never "we", "our" or "the team". He is one person.
 
-If a project's contribution rules ask to declare AI use, do not post there: tell the owner first and let him decide.
+Only exception: if a project's contribution rules require declaring AI use, declare it there, in one short line and only where they ask for it.
