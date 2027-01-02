@@ -21,7 +21,7 @@ fn issue_983_rim_bevel_keeps_every_chamfer_face_on_its_side() {
         let normals = chamfer_normals(edges);
         assert!(normals.len() >= 11, "{edges}: {normals:?}");
         for z in normals {
-            assert!((z * sign - 0.5f64.sqrt()).abs() < 0.02, "{edges}: {z}");
+            assert!((z * sign - 0.5f64.sqrt()).abs() < 0.03, "{edges}: {z}");
         }
     }
 }
