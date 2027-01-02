@@ -2529,13 +2529,28 @@ fn try_bevel_z_rims(
             }
         }
         // Snap miter-drifted circular chamfer rings (`r_miter = R - w*sec(pi/N)`) to exact `R - w`.
+        // Only corners that lie on that cylinder: another corner can be as far from its axis by
+        // chance. Where an arc meets a straight side, the corner moves only if it is a small step.
         for (origin, z_cap, r_target) in cones_to_snap {
-            for v in &mut m.verts {
-                if (v.z - z_cap).abs() < 1e-6 {
+            let at_top = z_cap == z1;
+            let (ring, base, w) = if at_top {
+                (&rings[rings.len() - 1], &existing[k - 1].0, w_top)
+            } else {
+                (&rings[0], &existing[0].0, w_bot)
+            };
+            let on_wall: Vec<bool> = base
+                .iter()
+                .map(|p| ((p.0 - origin.x).hypot(p.1 - origin.y) - (r_target + w)).abs() < xy_tol)
+                .collect();
+            for (j, &vi) in ring.iter().enumerate() {
+                let v = &mut m.verts[vi];
+                if on_wall[j] && (v.z - z_cap).abs() < 1e-6 {
                     let dx = v.x - origin.x;
                     let dy = v.y - origin.y;
                     let r = dx.hypot(dy);
-                    if r > 1e-9 && (r - r_target).abs() < 0.05 * r_target {
+                    let within_arc = on_wall[(j + 1) % n] && on_wall[(j + n - 1) % n];
+                    let reach = if within_arc { 0.05 * r_target } else { 0.1 * w };
+                    if r > 1e-9 && (r - r_target).abs() < reach {
                         v.x = origin.x + dx * (r_target / r);
                         v.y = origin.y + dy * (r_target / r);
                     }
