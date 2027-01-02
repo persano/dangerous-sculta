@@ -6,14 +6,16 @@ A fork of [wrong-nebula/sculta](https://github.com/wrong-nebula/sculta) (v0.6.0)
 
 | From | Taken |
 | --- | --- |
-| [milnet01](https://github.com/milnet01/forma) (Anthony Schemel) | Cylinder colours after shallow cuts, blind pockets kept out of rim bevels, `repair()` patches inside the opening, scene smoothing on `inst()` copies, flat sides on many-sided polygons, several diagnostics |
+| [milnet01](https://github.com/milnet01/forma) (Anthony Schemel) | Cylinder colours after shallow cuts, blind pockets kept out of rim bevels, `repair()` patches inside the opening, scene smoothing on `inst()` copies, flat sides on many-sided polygons, cut walls in the part's own colour, smoothing kept through cuts and joins, several diagnostics |
 | [Phaired](https://github.com/Phaired/sculta) | `FLOATING_PART` warning for parts that rest on nothing |
 | [P1ayer-1](https://github.com/P1ayer-1/forma) (Noah Persaud) | `section`, `labels` and `diff` [views](docs/feedback-views.md), `&` selectors and edge coordinate thresholds |
 | [KerryChia](https://github.com/KerryChia/sculta) | Vertical-edge bevels around inner holes |
-| [onlinegill](https://github.com/onlinegill/forma) (Sukhpal Gill) | Polygon-cylinder fast path, workplane and joint checks (#917, #912, #913) |
+| [onlinegill](https://github.com/onlinegill/forma) (Sukhpal Gill) | Polygon-cylinder fast path, workplane and joint checks (#917, #912, #913), inward round `offset2d` at tight corners and flush-bore contact (#984, #994) |
 | [mixloom](https://github.com/mixloom/cadnap) | Concave-outline bevel test |
+| [Bortlesboat](https://github.com/Bortlesboat/sculta) | Parts with different merged smoothing keep their own mesh in a `.glb` (#978) |
+| zhangxiangnan, aurelatioukpe | Cuts that miss a cylinder leave it alone, and unions never refine it (#995) |
 
-Also here: `COPLANAR_FACES` warning (#927).
+Also here: `COPLANAR_FACES` warning (#927), and rim bevels that move only the corners of their own arc (#983).
 
 ---
 
