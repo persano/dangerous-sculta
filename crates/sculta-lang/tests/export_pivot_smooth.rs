@@ -145,6 +145,27 @@ fn bare_flat_makes_untouched_parts_flat_but_not_explicitly_smoothed_ones() {
 }
 
 #[test]
+fn glb_dedup_respects_merged_smoothing_spans() {
+    for flat_name in ["a", "z"] {
+        let s = run(&format!(
+            r#"
+            _base = box(2,2,0.2) | flat()
+            _dial = cyl(1,1,segs=16,at=(0,0,1))
+            {flat_name} = merge(_base, _dial | flat())
+            b = merge(_base, _dial | smooth(60)) | move(3,0,0)
+            c = b | move(3,0,0)
+            "#
+        ));
+        let json = glb_json(&s.export_scene_glb_bytes(true).unwrap());
+        let flat = node(&json, flat_name);
+        let smooth = node(&json, "b");
+        assert_ne!(flat["mesh"], smooth["mesh"]);
+        assert!(vertex_count(&json, flat) > vertex_count(&json, smooth));
+        assert_eq!(smooth["mesh"], node(&json, "c")["mesh"]);
+    }
+}
+
+#[test]
 fn export_settings_roll_back_with_the_scene() {
     let mut s = Scene::new();
     eval_script(&mut s, Dialect::Pipe, "a = box(1, 1, 1)\n").unwrap();

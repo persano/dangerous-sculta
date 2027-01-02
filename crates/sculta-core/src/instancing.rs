@@ -752,9 +752,11 @@ pub fn deduplicate_scene_nodes<'a>(nodes: &[SceneExportNode<'a>]) -> Deduplicate
         let mut matched: Option<(usize, Trs)> = None;
 
         for entry in bucket.iter_mut() {
-            // The structural hash omits texture data. Only share a prototype
-            // when its material bindings (including samplers) also match.
-            if entry.mesh.materials != node.mesh.materials {
+            // The signature omits texture bindings and the per-face smoothing
+            // spans of merged meshes. Both affect the exported primitives.
+            if entry.mesh.materials != node.mesh.materials
+                || entry.mesh.smooth_spans() != node.mesh.smooth_spans()
+            {
                 continue;
             }
             if let Some((recovered, kind)) =
