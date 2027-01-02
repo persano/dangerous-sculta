@@ -8617,7 +8617,7 @@ fn boolean_op_owned_step(
     op_id: u32,
     require_clean_edges: bool,
 ) -> OwnedBoolStepResult {
-    if let Some(refined) = refine_analytic_cylinders_for_tool(&a, b) {
+    if let Some(refined) = refine_analytic_cylinders_for_tool(&a, b, op) {
         a = refined;
         a_certs = a.certificates();
     }
@@ -8718,7 +8718,7 @@ fn boolean_op_with_certs(
     op_id: u32,
     write_certs: bool,
 ) -> Result<(PolyMesh, (bool, bool)), String> {
-    let refined_a = refine_analytic_cylinders_for_tool(a, b);
+    let refined_a = refine_analytic_cylinders_for_tool(a, b, op);
     let a_use = refined_a.as_ref().unwrap_or(a);
     let certs_use = if refined_a.is_some() {
         None
@@ -8852,8 +8852,9 @@ impl CylinderWall {
 /// to miss a shallow cut from `b` (e.g. a 0.03 mm flat on a 32-seg cylinder rotated 5.625°, #877).
 /// Returns a refined copy of `a` whose affected cylinder rings are subdivided onto the exact
 /// analytic radius `R` so the cut succeeds cleanly at any rotation angle.
-fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<PolyMesh> {
-    if a.faces.is_empty() || b.faces.is_empty() {
+fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh, op: BoolOp) -> Option<PolyMesh> {
+    // A union has no shallow cut to recover. Refining only its left operand breaks symmetry.
+    if op == BoolOp::Union || a.faces.is_empty() || b.faces.is_empty() {
         return None;
     }
     let mut walls: Vec<Option<CylinderWall>> = a.surfaces.iter().map(CylinderWall::of).collect();
@@ -8873,14 +8874,17 @@ fn refine_analytic_cylinders_for_tool(a: &PolyMesh, b: &PolyMesh) -> Option<Poly
         let Some(wall) = wall else { continue };
         if let Some(pieces) = wall.split_for(b, &tool_bb) {
             let current = refined.as_ref().unwrap_or(a);
-            refined = Some(subdivide_outer_cylinder_surface(
+            if let Some(candidate) = subdivide_outer_cylinder_surface(
                 current,
                 id as u32,
                 wall.origin,
                 wall.axis,
                 wall.radius,
                 pieces,
-            )?);
+                (op == BoolOp::Difference).then_some(b),
+            ) {
+                refined = Some(candidate);
+            }
         }
     }
     refined.filter(|mesh| crate::invariants::MeshInvariants::compute(mesh).is_valid_solid())
@@ -8948,6 +8952,7 @@ fn copy_face_attributes(src: &Face, dst: &mut Face, at: &[EdgePoint]) {
 
 /// Watertightly subdivide circumferential edges of outer analytic cylinder `sid` by factor `mult`,
 /// projecting new vertices onto exact radius `radius` and splicing matching cap polygon rims.
+/// For a difference, discard the candidate if the cutter misses the added material.
 fn subdivide_outer_cylinder_surface(
     mesh: &PolyMesh,
     sid: u32,
@@ -8955,6 +8960,7 @@ fn subdivide_outer_cylinder_surface(
     axis: Vec3,
     radius: f64,
     mult: usize,
+    cutter: Option<&PolyMesh>,
 ) -> Option<PolyMesh> {
     let target_sr = Some(SurfaceRef::new(sid, true));
     let mut out = PolyMesh::new();
@@ -9083,7 +9089,73 @@ fn subdivide_outer_cylinder_surface(
         out.set_smooth_spans(spans);
     }
 
+    if let Some(tool) = cutter {
+        if !tool_reaches_refinement(mesh, &out, sid, tool, get_chain) {
+            return None;
+        }
+    }
     Some(out)
+}
+
+/// Distance to the axis alone can select a cutter past a cap or clear of a tilted
+/// wall (#995). Test the actual strip added by subdivision. A cut can enter it
+/// through the rim or lie entirely inside it without crossing the outer wall.
+fn tool_reaches_refinement(
+    original: &PolyMesh,
+    refined: &PolyMesh,
+    sid: u32,
+    tool: &PolyMesh,
+    chain: impl Fn(usize, usize) -> Option<Vec<usize>>,
+) -> bool {
+    let Some(frame) = SiFrame::new(refined.aabb()) else {
+        return false;
+    };
+    let surface = Some(SurfaceRef::new(sid, true));
+    let mut strip = Vec::new();
+    let mut push = |t: [usize; 3]| {
+        if let Some(tri) = frame.triangle(t.map(|i| refined.verts[i])) {
+            strip.push(tri);
+        }
+    };
+    // The old wall faces inward. Close each split edge with a fan from the
+    // original chord to its new arc. Original vertex indices survive subdivision.
+    for (fi, face) in original.faces.iter().enumerate() {
+        if face.surface != surface {
+            continue;
+        }
+        for [a, b, c] in original.triangulate_face(fi) {
+            push([a, c, b]);
+        }
+        for (i, &u) in face.verts.iter().enumerate() {
+            let v = face.verts[(i + 1) % face.verts.len()];
+            if let Some(arc) = chain(u, v) {
+                for pair in arc[1..].windows(2) {
+                    push([u, pair[1], pair[0]]);
+                }
+            }
+        }
+    }
+    for (fi, face) in refined.faces.iter().enumerate() {
+        if face.surface == surface {
+            for tri in refined.triangulate_face(fi) {
+                push(tri);
+            }
+        }
+    }
+
+    let bvh = TriBvh::build(&strip);
+    let mut hits = Vec::new();
+    (0..tool.faces.len())
+        .flat_map(|fi| tool.triangulate_face(fi))
+        .filter_map(|t| frame.triangle(t.map(|i| tool.verts[i])))
+        .any(|tri| {
+            bvh.query_aabb(&tri.aabb, 0.0, &mut hits);
+            // Opposite coplanar faces just touch. Probe inside the tool for containment.
+            hits.iter().any(|&i| {
+                let other = &strip[i as usize];
+                tri.normal.dot(other.normal) > -1.0 + 1e-12 && tris_overlap_3d(&tri, other, false)
+            }) || bvh.point_inside(&strip, tri.centroid() - tri.normal * PLANE_EPS)
+        })
 }
 
 /// Explain why `res` cannot be the true result of `a op b`, or `None` when nothing speaks against
