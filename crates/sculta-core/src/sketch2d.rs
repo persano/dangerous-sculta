@@ -462,9 +462,16 @@ pub fn offset_2d(
                 raw.push(p1);
             } else {
                 let r = delta.abs();
-                let segs_here = ((sweep.abs() / (0.5 * PI)) * (arc_segs as f64))
+                let mut segs_here = ((sweep.abs() / (0.5 * PI)) * (arc_segs as f64))
                     .ceil()
-                    .clamp(1.0, arc_segs as f64) as usize;
+                    .max(1.0) as usize;
+                if delta < 0.0 {
+                    // Ensure inward round-join chord midpoints stay >= 0.99 * r from the
+                    // corner so they clear the 0.98 * r boundary guard (#984).
+                    let max_half_step = 0.99_f64.acos();
+                    let min_inward_segs = (sweep.abs() / (2.0 * max_half_step)).ceil().max(1.0) as usize;
+                    segs_here = segs_here.max(min_inward_segs);
+                }
                 for k in 0..=segs_here {
                     let a = a1 + sweep * (k as f64) / (segs_here as f64);
                     raw.push((curr.0 + r * a.cos(), curr.1 + r * a.sin()));

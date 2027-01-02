@@ -149,6 +149,48 @@ fn test_sketch2d_fillet_chamfer_and_offset() {
 
     // Over-inward offset collapses cleanly to error
     assert!(offset_2d(&sq, -6.0, JoinStyle2d::Miter, 6).is_err());
+
+    // #984: inward round joins at low segs or sharp concave turns must not falsely collapse
+    let l_ccw = vec![
+        (0.0, 0.0),
+        (4.0, 0.0),
+        (4.0, 1.0),
+        (1.0, 1.0),
+        (1.0, 4.0),
+        (0.0, 4.0),
+    ];
+    let mut l_cw = l_ccw.clone();
+    l_cw.reverse();
+    for segs in [2, 3, 4, 8] {
+        for poly in [&l_ccw, &l_cw] {
+            let off = offset_2d(poly, -0.2, JoinStyle2d::Round, segs)
+                .expect("L-shape inward round offset should not collapse");
+            assert_eq!(off.len(), 1);
+            assert!(region_net_area(&off) > 3.5);
+            let m = extrude_region_2d(&off, 0.0, 1.0, 1).unwrap();
+            assert!(is_wt(&MeshInvariants::compute(&m)));
+        }
+    }
+
+    // #984 (Ekko82): sharper concave turn at default segs=6 must also stay valid
+    let sharp_ccw = vec![
+        (0.0, 0.0),
+        (8.0, 0.0),
+        (8.0, 1.0),
+        (2.0, 1.0),
+        (6.0, 4.0),
+        (0.0, 4.0),
+    ];
+    let mut sharp_cw = sharp_ccw.clone();
+    sharp_cw.reverse();
+    for poly in [&sharp_ccw, &sharp_cw] {
+        let off = offset_2d(poly, -0.2, JoinStyle2d::Round, 6)
+            .expect("sharp-turn inward round offset at default segs=6 should not collapse");
+        assert_eq!(off.len(), 1);
+        assert!(region_net_area(&off) > 13.0);
+        let m = extrude_region_2d(&off, 0.0, 1.0, 1).unwrap();
+        assert!(is_wt(&MeshInvariants::compute(&m)));
+    }
 }
 
 #[test]

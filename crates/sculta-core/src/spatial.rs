@@ -1323,11 +1323,11 @@ fn has_deep_penetration(
     let eps = (1e-4 * scale).max(1e-9);
     let nudge = (2e-4 * scale).max(1e-7);
     let min_clear_sq = (eps * 0.25) * (eps * 0.25);
-    let is_strictly_inside = |p: Vec3, dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
+    let is_strictly_inside = |p: Vec3, dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb, clear_sq: f64| -> bool {
         // Test O(log N) BVH surface clearance before O(N) winding-number integration so flush
         // contacts reject immediately without running atan2 over all triangles.
         if !dst_bb.overlaps(&Aabb { min: p, max: p }, 0.0)
-            || dst_bvh.point_within_dist_sq(dst, p, min_clear_sq)
+            || dst_bvh.point_within_dist_sq(dst, p, clear_sq)
         {
             return false;
         }
@@ -1347,18 +1347,22 @@ fn has_deep_penetration(
                 continue;
             }
             if let Some(q) = strict_piercing_witness(&ta.v, &tb.v, eps, nudge) {
-                if is_strictly_inside(q, tris_b, bvh_b, bbb) {
+                if is_strictly_inside(q, tris_b, bvh_b, bbb, min_clear_sq) {
                     return true;
                 }
             }
             if let Some(q) = strict_piercing_witness(&tb.v, &ta.v, eps, nudge) {
-                if is_strictly_inside(q, tris_a, bvh_a, bba) {
+                if is_strictly_inside(q, tris_a, bvh_a, bba, min_clear_sq) {
                     return true;
                 }
             }
         }
     }
     // 2. Check whether any inward-nudged face centroid of A is strictly inside B (catches full containment).
+    // Require at least `0.9 * nudge` clearance from B's surface so a shared-boundary sliver whose
+    // inward normal is angled across a mating seam does not register as deep penetration (#994),
+    // while same-side coplanar overlaps (clearance ≈ nudge) and full containment still trigger.
+    let centroid_clear_sq = (0.9 * nudge) * (0.9 * nudge);
     let check_centroids = |src: &[FastTri], dst: &[FastTri], dst_bvh: &SpatialBvh, dst_bb: &Aabb| -> bool {
         for t in src {
             if aabb_dist_sq(&t.aabb, dst_bb) > 0.0 {
@@ -1371,7 +1375,7 @@ fn has_deep_penetration(
                 continue;
             }
             let p_in = c - n * (nudge / nl);
-            if is_strictly_inside(p_in, dst, dst_bvh, dst_bb) {
+            if is_strictly_inside(p_in, dst, dst_bvh, dst_bb, centroid_clear_sq) {
                 return true;
             }
         }
