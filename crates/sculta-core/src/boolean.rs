@@ -1255,8 +1255,8 @@ fn intern_tags(
 }
 
 /// The palette for `a` combined with `b`, and where each of `b`'s materials went in it
-/// (empty when neither is painted). An added part keeps its own color. A cut's walls take
-/// the part's [`main_color`], unless the cutter is painted.
+/// (empty when neither is painted). An added part keeps its own color. A cut's walls, and an
+/// added part with no materials, take the part's [`main_color`].
 pub(crate) fn merge_palettes(a: &PolyMesh, b: &PolyMesh, op: BoolOp) -> (Vec<crate::mesh::Material>, Vec<u16>) {
     let mut merged = a.materials.clone();
     if merged.is_empty() && b.materials.is_empty() {
@@ -1269,7 +1269,8 @@ pub(crate) fn merge_palettes(a: &PolyMesh, b: &PolyMesh, op: BoolOp) -> (Vec<cra
     let b_mats = if b.materials.is_empty() { std::slice::from_ref(&unpainted) } else { &b.materials };
     let mut remap = Vec::with_capacity(b_mats.len());
     for bm in b_mats {
-        let pos = if op != BoolOp::Union && !a.faces.is_empty() && *bm == unpainted {
+        let plain = *bm == unpainted && (op != BoolOp::Union || b.materials.is_empty());
+        let pos = if plain && !a.faces.is_empty() {
             usize::from(main_color(a))
         } else {
             merged.iter().position(|m| m == bm).unwrap_or_else(|| {
@@ -14615,7 +14616,14 @@ mod tests {
             let mut kept = [0, 0];
             for (fi, f) in res.faces.iter().enumerate() {
                 assert!(f.tags.iter().all(|t| !t.starts_with('\u{1}')), "result {ri}: tag left on face {fi}");
-                if f.op_id == 4 {
+                let c = res.face_centroid(fi);
+                let in_tool = |t: &PolyMesh| {
+                    let bb = t.aabb();
+                    let d = c - bb.center();
+                    let half = bb.size() * 0.5;
+                    d.x.abs() < half.x + 1e-6 && d.y.abs() < half.y + 1e-6 && d.z.abs() < half.z + 1e-6
+                };
+                if tools.iter().any(in_tool) {
                     continue; // a wall the tool made
                 }
                 let on_box = res.verts[f.verts[0]].x > 2.0;

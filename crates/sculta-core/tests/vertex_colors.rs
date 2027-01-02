@@ -475,7 +475,7 @@ fn painted(mut mesh: PolyMesh, name: &str) -> PolyMesh {
 
 // FORMA-0089: a square hole used to be grey in a red part where a round one was red.
 #[test]
-fn a_cut_shows_the_color_of_the_part_and_an_added_part_keeps_its_own() {
+fn a_cut_and_an_unpainted_addition_take_the_color_of_the_part() {
     use sculta_core::boolean::boolean_batch;
     let part = painted(make_box(2.0, 2.0, 1.0, 1), "red");
     let mut turned = make_box(0.5, 0.5, 4.0, 2);
@@ -498,7 +498,7 @@ fn a_cut_shows_the_color_of_the_part_and_an_added_part_keeps_its_own() {
             assert_eq!(paint.keys().collect::<Vec<_>>(), ["red", "yellow"], "{name} {op:?}");
         }
         let added = painted_areas(&boolean_op(&part, tool, BoolOp::Union, None, 3).unwrap());
-        assert_eq!(added.keys().collect::<Vec<_>>(), ["default", "red"], "{name}");
+        assert_eq!(added.keys().collect::<Vec<_>>(), ["red"], "{name}");
     }
 
     // Paint under later paint no longer counts, and smooth cuts follow the same rule.
@@ -509,7 +509,7 @@ fn a_cut_shows_the_color_of_the_part_and_an_added_part_keeps_its_own() {
     let ball = &tools[2].1;
     for (op, want) in [
         (SmoothBoolOp::Difference, vec!["blue"]),
-        (SmoothBoolOp::Union, vec!["blue", "default"]),
+        (SmoothBoolOp::Union, vec!["blue"]),
     ] {
         let smooth = sculta_core::sdf_blend::smooth_boolean(&blue, ball, op, 0.1, 0.1, 3).unwrap();
         assert_eq!(painted_areas(&smooth).into_keys().collect::<Vec<_>>(), want, "{op:?}");
